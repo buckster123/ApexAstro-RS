@@ -111,16 +111,30 @@ impl IngestSource for FinkTransientConnector {
             "class": self.alert_class,
             "n": limit.clamp(1, 100),
         });
-        let text = self
+        let text = match self
             .client
             .post_json_text(
-                "fink_portal",
-                "https://api.fink-portal.org/api/v1/latests",
+                "fink_ztf_portal",
+                "https://api.ztf.fink-portal.org/api/v1/latests",
                 &body,
-                "Check Fink broker status at https://fink-portal.org or retry with class='Unknown'.",
+                "Trying fallback api.fink-portal.org endpoint.",
             )
             .await
-            .map_err(|d| anyhow::anyhow!("{} (http={:?}): {}", d.upstream, d.http_status, d.root_cause))?;
+        {
+            Ok(t) => t,
+            Err(_) => self
+                .client
+                .post_json_text(
+                    "fink_portal",
+                    "https://api.fink-portal.org/api/v1/latests",
+                    &body,
+                    "Check Fink broker status at https://fink-portal.org or try class='Early SN Ia candidate'.",
+                )
+                .await
+                .map_err(|d| {
+                    anyhow::anyhow!("{} (http={:?}): {}", d.upstream, d.http_status, d.root_cause)
+                })?,
+        };
         Self::parse_alerts(&text)
     }
 }

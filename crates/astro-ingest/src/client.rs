@@ -9,10 +9,13 @@ use url::Url;
 /// Explicitly allowlisted public astronomical archive & broker hosts.
 pub const DEFAULT_ALLOWED_HOSTS: &[&str] = &[
     "api.fink-portal.org",
+    "api.ztf.fink-portal.org",
+    "api.lsst.fink-portal.org",
     "fink-portal.org",
     "fink-broker.org",
     "simbad.cds.unistra.fr",
     "simbad.u-strasbg.fr",
+    "simbad.harvard.edu",
     "vizier.cds.unistra.fr",
     "tapvizier.cds.unistra.fr",
     "gea.esac.esa.int",

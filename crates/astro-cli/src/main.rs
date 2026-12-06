@@ -363,7 +363,7 @@ fn cmd_poll(
 
 async fn cmd_crossmatch(ra: f64, dec: f64, radius_arcsec: f64, as_json: bool) -> Result<()> {
     let coord = SkyCoord::new(ra, dec)?;
-    let client = AstroHttpClient::new(25)?;
+    let client = AstroHttpClient::new(12)?;
     let report = crossmatch_all(&client, coord, radius_arcsec).await;
     if as_json {
         let env = AuxResponse::ok(

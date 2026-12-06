@@ -124,15 +124,39 @@ async fn query_simbad_tap(
         .append_pair("format", "json")
         .append_pair("query", &adql)
         .finish();
-    let url = format!("https://simbad.cds.unistra.fr/simbad/sim-tap/sync?{encoded}");
-    let text = client
-        .get_text(
-            "simbad_tap",
-            &url,
-            "SIMBAD TAP may be temporarily busy; retry in 30s or query VizieR directly.",
-        )
-        .await?;
-    parse_tap_json(&text, "SIMBAD", coord)
+
+    let mirrors = [
+        (
+            "simbad_cds",
+            format!("https://simbad.cds.unistra.fr/simbad/sim-tap/sync?{encoded}"),
+        ),
+        (
+            "simbad_harvard",
+            format!("https://simbad.harvard.edu/simbad/sim-tap/sync?{encoded}"),
+        ),
+    ];
+
+    let mut last_err = None;
+    for (label, url) in mirrors {
+        match client
+            .get_text(
+                label,
+                &url,
+                "SIMBAD TAP mirror unavailable; automatic failover attempted.",
+            )
+            .await
+        {
+            Ok(text) => return parse_tap_json(&text, "SIMBAD", coord),
+            Err(diag) => last_err = Some(diag),
+        }
+    }
+    Err(last_err.unwrap_or(HonestDiagnostic {
+        upstream: "simbad_tap".into(),
+        http_status: None,
+        root_cause: "all SIMBAD TAP mirrors failed".into(),
+        retry_after_secs: Some(30),
+        fallback_hint: Some("Retry in 30s or check CDS/Harvard SIMBAD status.".into()),
+    }))
 }
 
 async fn query_vizier_gaia_tap(
