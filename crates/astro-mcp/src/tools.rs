@@ -1,0 +1,92 @@
+//! JSON Schema definitions for the 6 core Agent-First (AUX) MCP tools.
+
+use serde_json::{json, Value};
+
+pub fn all_tool_schemas() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "astro_poll_candidates",
+            "description": "Fetch top-ranked anomaly candidates from the local Layer 1 SQLite triage queue, filtered by surprise score, domain tag, or source. Returns compact AUX candidate cards with next_actions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+                    "min_surprise": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
+                    "domain": { "type": "string", "description": "Optional domain tag filter (e.g. optical_transient, single_transit_exoplanet)" },
+                    "source": { "type": "string", "description": "Optional connector source filter (e.g. rubin_fink, tess_mast)" }
+                }
+            }
+        }),
+        json!({
+            "name": "astro_crossmatch_all",
+            "description": "Parallel cone-search across SIMBAD TAP and VizieR Gaia DR3 TAP. Returns separation-sorted matches, a novelty verdict, honest upstream diagnostics, and follow-up affordances.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["ra_deg", "dec_deg"],
+                "properties": {
+                    "ra_deg": { "type": "number", "description": "Right Ascension in decimal degrees [0, 360)" },
+                    "dec_deg": { "type": "number", "description": "Declination in decimal degrees [-90, 90]" },
+                    "radius_arcsec": { "type": "number", "minimum": 0.5, "maximum": 120.0, "default": 10.0 }
+                }
+            }
+        }),
+        json!({
+            "name": "astro_inspect_timeseries",
+            "description": "Run Layer 1 single-transit dip detection, robust MAD statistics, and Haar wavelet transient energy analysis on a light curve. Never echoes raw arrays back into context.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["timestamps", "values"],
+                "properties": {
+                    "timestamps": { "type": "array", "items": { "type": "number" }, "description": "Timestamps in days (MJD/BTJD)" },
+                    "values": { "type": "array", "items": { "type": "number" }, "description": "Flux or signal values" },
+                    "policy_name": { "type": "string", "description": "Optional registered triage policy name" }
+                }
+            }
+        }),
+        json!({
+            "name": "astro_render_triplet",
+            "description": "Render a VLM-ready [Science | Reference | Difference] composite PNG triplet with arcsinh stretching, target reticles, and N/E orientation markers from local FITS file paths.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["science_fits", "reference_fits"],
+                "properties": {
+                    "science_fits": { "type": "string", "description": "Path to 2D Science FITS file" },
+                    "reference_fits": { "type": "string", "description": "Path to 2D Reference FITS file" },
+                    "difference_fits": { "type": "string", "description": "Optional path to pre-computed Difference FITS file" },
+                    "output_name": { "type": "string", "description": "Optional output PNG filename under artifacts/" },
+                    "panel_size": { "type": "integer", "minimum": 64, "maximum": 512, "default": 192 }
+                }
+            }
+        }),
+        json!({
+            "name": "astro_run_sandbox_script",
+            "description": "Execute a confined, ephemeral Python analysis script (astropy/lightkurve/astroquery) with scrubbed environment, strict timeout, and token-budgeted output.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["script"],
+                "properties": {
+                    "script": { "type": "string", "description": "Python source code to execute inside the ephemeral sandbox" },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120, "default": 30 }
+                }
+            }
+        }),
+        json!({
+            "name": "astro_register_detector",
+            "description": "Validate and register a declarative TOML/JSON Layer 1 triage policy (SNR cutoffs, cosmic-ray sharpness limit, single-transit sigma) for continuous anomaly filtering and self-evolution.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string", "description": "Policy identifier (alphanumeric, '_' or '-')" },
+                    "version": { "type": "string", "default": "1.0.0" },
+                    "min_cutout_snr": { "type": "number", "default": 5.0 },
+                    "max_cosmic_ray_sharpness": { "type": "number", "default": 8.0 },
+                    "min_transit_dip_sigma": { "type": "number", "default": 4.0 },
+                    "min_transit_points": { "type": "integer", "default": 3 },
+                    "min_surprise_emit": { "type": "number", "default": 0.55 },
+                    "enable_local_onnx": { "type": "boolean", "default": true }
+                }
+            }
+        }),
+    ]
+}

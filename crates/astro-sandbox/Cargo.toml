@@ -1,0 +1,17 @@
+[package]
+name = "astro-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Confined, ephemeral Python subprocess runner for astropy/lightkurve/astroquery scripts with strict timeouts, clean env, and honest diagnostics."
+
+[dependencies]
+anyhow.workspace = true
+astro-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true

@@ -1,0 +1,10 @@
+/target
+models/*.onnx
+models/*.bin
+*.fits
+*.fit
+*.fts
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

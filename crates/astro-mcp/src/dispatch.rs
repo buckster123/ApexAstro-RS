@@ -1,0 +1,455 @@
+//! JSON-RPC dispatch and AUX tool handlers for `astro-mcp`.
+
+use std::sync::Arc;
+
+use astro_core::fits::read_fits_2d;
+use astro_core::{
+    render_triplet_png, AuxResponse, CandidateFilter, CandidateStore, HonestDiagnostic, NextAction,
+    SkyCoord, TimeSeries, TripletOptions,
+};
+use astro_ingest::{crossmatch_all, NoveltyVerdict};
+use astro_sandbox::{run_python_script, SandboxConfig};
+use astro_triage::{score_cutout_pair, score_timeseries, PolicyStore, TriagePolicy};
+use serde_json::{json, Value};
+
+use crate::{tools, AstroMcpContext};
+
+pub fn handle_initialize(req: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "result": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": "astro-mcp",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    })
+}
+
+pub fn handle_ping(req: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "result": {}
+    })
+}
+
+pub fn tools_list(req: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "result": { "tools": tools::all_tool_schemas() }
+    })
+}
+
+pub fn method_not_found(req: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "error": { "code": -32601, "message": "method not found" }
+    })
+}
+
+pub fn parse_error() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": Value::Null,
+        "error": { "code": -32700, "message": "parse error" }
+    })
+}
+
+/// Panic-isolated MCP tool dispatcher.
+pub async fn dispatch_tool(msg: Value, ctx: Arc<AstroMcpContext>) -> Value {
+    let id = msg["id"].clone();
+    let handle = tokio::spawn(async move {
+        let params = &msg["params"];
+        let name = params["name"].as_str().unwrap_or("").to_string();
+        let args = params["arguments"].clone();
+        route(&name, &args, ctx).await
+    });
+
+    match handle.await {
+        Ok(Ok(val)) => {
+            let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": text }]
+                }
+            })
+        }
+        Ok(Err((code, message))) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message }
+        }),
+        Err(join_err) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32603,
+                "message": format!("tool handler panicked (isolated): {join_err}")
+            }
+        }),
+    }
+}
+
+async fn route(
+    name: &str,
+    args: &Value,
+    ctx: Arc<AstroMcpContext>,
+) -> Result<Value, (i32, String)> {
+    match name {
+        "astro_poll_candidates" => tool_poll_candidates(args, &ctx),
+        "astro_crossmatch_all" => tool_crossmatch_all(args, &ctx).await,
+        "astro_inspect_timeseries" => tool_inspect_timeseries(args, &ctx),
+        "astro_render_triplet" => tool_render_triplet(args, &ctx),
+        "astro_run_sandbox_script" => tool_run_sandbox_script(args, &ctx).await,
+        "astro_register_detector" => tool_register_detector(args, &ctx),
+        other => Err((-32601, format!("unknown tool: {other}"))),
+    }
+}
+
+fn tool_poll_candidates(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
+    let filter = CandidateFilter {
+        limit: args["limit"].as_u64().map(|v| v as usize),
+        min_surprise: args["min_surprise"].as_f64(),
+        domain: args["domain"].as_str().map(|s| s.to_string()),
+        source: args["source"].as_str().map(|s| s.to_string()),
+    };
+    let store = CandidateStore::open(ctx.db_path()).map_err(|e| (-32603, e.to_string()))?;
+    let candidates = store.poll(&filter).map_err(|e| (-32603, e.to_string()))?;
+
+    let mut next_actions = Vec::new();
+    if let Some(first) = candidates.first() {
+        if let Some(coord) = first.coord {
+            next_actions.push(NextAction::new(
+                "astro_crossmatch_all",
+                json!({ "ra_deg": coord.ra_deg, "dec_deg": coord.dec_deg, "radius_arcsec": 10.0 }),
+                format!(
+                    "Cross-match top candidate {} against SIMBAD & Gaia DR3",
+                    first.source_id
+                ),
+            ));
+        }
+    } else {
+        next_actions.push(NextAction::new(
+            "astro_register_detector",
+            json!({ "name": "default_v1", "min_surprise_emit": 0.5 }),
+            "Configure or verify Layer 1 detector policy, or ingest candidates via `apex-astro triage-demo` / `apex-astro scan`",
+        ));
+    }
+
+    let env = AuxResponse::ok(
+        format!(
+            "Returned {} candidate(s) from local triage queue",
+            candidates.len()
+        ),
+        json!({ "count": candidates.len(), "candidates": candidates }),
+        next_actions,
+    );
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
+async fn tool_crossmatch_all(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
+    let ra = args["ra_deg"]
+        .as_f64()
+        .ok_or_else(|| (-32602, "ra_deg (number) is required".to_string()))?;
+    let dec = args["dec_deg"]
+        .as_f64()
+        .ok_or_else(|| (-32602, "dec_deg (number) is required".to_string()))?;
+    let radius = args["radius_arcsec"].as_f64().unwrap_or(10.0);
+    let coord = SkyCoord::new(ra, dec).map_err(|e| (-32602, e.to_string()))?;
+
+    let report = crossmatch_all(&ctx.http, coord, radius).await;
+    let mut next_actions = Vec::new();
+    match report.verdict {
+        NoveltyVerdict::UnmatchedHighNovelty => {
+            next_actions.push(NextAction::new(
+                "astro_run_sandbox_script",
+                json!({ "script": format!("# Query MPC/TESS around RA={ra:.5}, Dec={dec:.5}") }),
+                "Unmatched in SIMBAD/Gaia DR3 — check Minor Planet Center ephemeris or pull deeper archival exposures.",
+            ));
+        }
+        NoveltyVerdict::PossibleHostOrBlend | NoveltyVerdict::KnownCatalogObject => {
+            next_actions.push(NextAction::new(
+                "astro_poll_candidates",
+                json!({ "limit": 5, "min_surprise": 0.6 }),
+                "Review next highest-surprise candidate in the triage queue.",
+            ));
+        }
+        NoveltyVerdict::InconclusiveUpstreamBlocked => {}
+    }
+
+    let summary = format!(
+        "Crossmatch at {} (r={:.1}\"): {:?} ({} match(es) across {}/{} catalogs)",
+        coord.to_sexagesimal(),
+        report.radius_arcsec,
+        report.verdict,
+        report.matches.len(),
+        report.catalogs_succeeded.len(),
+        report.catalogs_queried.len()
+    );
+
+    let env = if report.diagnostics.is_empty() {
+        AuxResponse::ok(summary, report, next_actions)
+    } else if !report.catalogs_succeeded.is_empty() {
+        let diags = report.diagnostics.clone();
+        AuxResponse::partial(summary, report, diags, next_actions)
+    } else {
+        let first_diag = report
+            .diagnostics
+            .first()
+            .cloned()
+            .unwrap_or(HonestDiagnostic {
+                upstream: "crossmatch_all".into(),
+                http_status: None,
+                root_cause: "all upstream catalogs unreachable".into(),
+                retry_after_secs: Some(30),
+                fallback_hint: None,
+            });
+        AuxResponse::blocked(summary, report, first_diag, next_actions)
+    };
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
+fn tool_inspect_timeseries(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
+    let ts: Vec<f64> = args["timestamps"]
+        .as_array()
+        .ok_or_else(|| (-32602, "timestamps (number[]) is required".to_string()))?
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    let vals: Vec<f64> = args["values"]
+        .as_array()
+        .ok_or_else(|| (-32602, "values (number[]) is required".to_string()))?
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    let series = TimeSeries::new(ts, vals).map_err(|e| (-32602, e.to_string()))?;
+
+    let policy = args["policy_name"]
+        .as_str()
+        .and_then(|name| PolicyStore::new(ctx.policies_dir()).load(name).ok())
+        .unwrap_or_default();
+
+    let result = score_timeseries(&series, &policy);
+    let summary = format!(
+        "Inspected {} cadences: {} single-transit dip(s), surprise={:.3}, SNR={:.2}",
+        result.n_points,
+        result.single_transit_dips.len(),
+        result.score.surprise,
+        result.score.snr
+    );
+    let mut next_actions = Vec::new();
+    if !result.single_transit_dips.is_empty() {
+        next_actions.push(NextAction::new(
+            "astro_run_sandbox_script",
+            json!({ "script": "# Detrend with lightkurve PLD and verify centroid shift during dip" }),
+            "Single-transit dip detected — check centroid offset to rule out background eclipsing binary.",
+        ));
+    }
+    let env = AuxResponse::ok(summary, result, next_actions);
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
+fn tool_render_triplet(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
+    let sci_path = args["science_fits"]
+        .as_str()
+        .ok_or_else(|| (-32602, "science_fits (path) is required".to_string()))?;
+    let ref_path = args["reference_fits"]
+        .as_str()
+        .ok_or_else(|| (-32602, "reference_fits (path) is required".to_string()))?;
+
+    let sci = read_fits_2d(sci_path).map_err(|e| (-32602, e.to_string()))?;
+    let reference = read_fits_2d(ref_path).map_err(|e| (-32602, e.to_string()))?;
+    let diff_fits = match args["difference_fits"].as_str() {
+        Some(p) => Some(read_fits_2d(p).map_err(|e| (-32602, e.to_string()))?),
+        None => None,
+    };
+
+    let mut opts = TripletOptions::default();
+    if let Some(sz) = args["panel_size"].as_u64() {
+        opts.panel_size = (sz as u32).clamp(64, 512);
+    }
+
+    let raw_name = args["output_name"].as_str().unwrap_or("triplet.png");
+    let safe_name: String = raw_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
+        .collect();
+    let filename = if safe_name.ends_with(".png") {
+        safe_name
+    } else {
+        format!("{safe_name}.png")
+    };
+    let out_path = ctx.artifacts_dir().join(filename);
+
+    let meta = render_triplet_png(
+        &sci.image,
+        &reference.image,
+        diff_fits.as_ref().map(|d| &d.image),
+        &out_path,
+        &opts,
+    )
+    .map_err(|e| (-32603, e.to_string()))?;
+
+    let triage = score_cutout_pair(&sci.image, &reference.image, &TriagePolicy::default())
+        .map_err(|e| (-32603, e.to_string()))?;
+
+    let mut next_actions = Vec::new();
+    if let Some(coord) = sci.header.center_coord {
+        next_actions.push(NextAction::new(
+            "astro_crossmatch_all",
+            json!({ "ra_deg": coord.ra_deg, "dec_deg": coord.dec_deg, "radius_arcsec": 10.0 }),
+            "Cross-match WCS center of Science FITS against SIMBAD & Gaia DR3.",
+        ));
+    }
+
+    let summary = format!(
+        "Rendered [Science | Reference | Difference] triplet to {} (peak SNR={:.2}, cosmic_ray={})",
+        meta.path, triage.peak_snr, triage.likely_cosmic_ray
+    );
+    let env = AuxResponse::ok(
+        summary,
+        json!({ "triplet": meta, "triage": triage }),
+        next_actions,
+    );
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
+async fn tool_run_sandbox_script(
+    args: &Value,
+    ctx: &AstroMcpContext,
+) -> Result<Value, (i32, String)> {
+    let script = args["script"]
+        .as_str()
+        .ok_or_else(|| (-32602, "script (string) is required".to_string()))?;
+    let mut cfg = SandboxConfig {
+        data_dir: Some(ctx.data_dir.clone()),
+        ..Default::default()
+    };
+    if let Some(t) = args["timeout_secs"].as_u64() {
+        cfg.timeout_secs = t.clamp(1, 120);
+    }
+
+    match run_python_script(&cfg, script).await {
+        Ok(out) => {
+            let summary = format!(
+                "Sandbox exited with code {} in {}ms",
+                out.exit_code, out.duration_ms
+            );
+            let env = AuxResponse::ok(summary, out, Vec::new());
+            Ok(serde_json::to_value(env).unwrap_or_default())
+        }
+        Err(diag) => {
+            let env = AuxResponse::blocked(
+                format!("Sandbox execution blocked: {}", diag.root_cause),
+                json!({ "python_bin": cfg.python_bin.display().to_string() }),
+                diag,
+                Vec::new(),
+            );
+            Ok(serde_json::to_value(env).unwrap_or_default())
+        }
+    }
+}
+
+fn tool_register_detector(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
+    let name = args["name"]
+        .as_str()
+        .ok_or_else(|| (-32602, "name (string) is required".to_string()))?
+        .to_string();
+    let defaults = TriagePolicy::default();
+    let policy = TriagePolicy {
+        name,
+        version: args["version"]
+            .as_str()
+            .unwrap_or(&defaults.version)
+            .to_string(),
+        min_cutout_snr: args["min_cutout_snr"]
+            .as_f64()
+            .unwrap_or(defaults.min_cutout_snr),
+        max_cosmic_ray_sharpness: args["max_cosmic_ray_sharpness"]
+            .as_f64()
+            .unwrap_or(defaults.max_cosmic_ray_sharpness),
+        min_transit_dip_sigma: args["min_transit_dip_sigma"]
+            .as_f64()
+            .unwrap_or(defaults.min_transit_dip_sigma),
+        min_transit_points: args["min_transit_points"]
+            .as_u64()
+            .map(|v| v as usize)
+            .unwrap_or(defaults.min_transit_points),
+        min_surprise_emit: args["min_surprise_emit"]
+            .as_f64()
+            .unwrap_or(defaults.min_surprise_emit),
+        enable_local_onnx: args["enable_local_onnx"]
+            .as_bool()
+            .unwrap_or(defaults.enable_local_onnx),
+    };
+
+    let store = PolicyStore::new(ctx.policies_dir());
+    let path = store.save(&policy).map_err(|e| (-32602, e.to_string()))?;
+    let onnx_active = policy.onnx_active_for_tier(ctx.tier);
+
+    let env = AuxResponse::ok(
+        format!(
+            "Registered Layer 1 detector policy '{}' at {} (tier={}, onnx_active={})",
+            policy.name,
+            path.display(),
+            ctx.tier.as_str(),
+            onnx_active
+        ),
+        json!({
+            "policy": policy,
+            "path": path.display().to_string(),
+            "tier": ctx.tier.as_str(),
+            "onnx_active": onnx_active
+        }),
+        vec![NextAction::new(
+            "astro_poll_candidates",
+            json!({ "min_surprise": policy.min_surprise_emit }),
+            "Poll candidates meeting the newly registered policy threshold.",
+        )],
+    );
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn mcp_handshake_and_timeseries_tool_work() {
+        let init = handle_initialize(&json!({"jsonrpc":"2.0","id":2,"method":"initialize"}));
+        assert_eq!(init["id"], 2);
+        assert_eq!(init["result"]["serverInfo"]["name"], "astro-mcp");
+
+        let ping = handle_ping(&json!({"jsonrpc":"2.0","id":3,"method":"ping"}));
+        assert_eq!(ping["id"], 3);
+        assert!(ping["result"].is_object());
+
+        let list = tools_list(&json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}));
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+
+        let dir = tempdir().unwrap();
+        let ctx = Arc::new(AstroMcpContext::with_data_dir(dir.path().to_path_buf()).unwrap());
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "astro_register_detector",
+                "arguments": { "name": "tess_single_v1", "min_transit_dip_sigma": 3.5 }
+            }
+        });
+        let resp = dispatch_tool(call, ctx).await;
+        assert!(resp["error"].is_null());
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("tess_single_v1"));
+    }
+}

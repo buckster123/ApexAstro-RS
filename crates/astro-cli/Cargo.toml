@@ -1,0 +1,25 @@
+[package]
+name = "astro-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Standalone CLI and MCP entrypoint binary (`apex-astro`) for ApexAstro-RS."
+
+[[bin]]
+name = "apex-astro"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+astro-core.workspace = true
+astro-ingest.workspace = true
+astro-mcp.workspace = true
+astro-sandbox.workspace = true
+astro-triage.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

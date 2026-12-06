@@ -1,0 +1,12 @@
+# ApexOS-RS plugins.toml drop-in snippet for ApexAstro-RS
+# Add this block to your ApexOS-RS plugins.toml (or install via install.sh --with-astro)
+
+[plugins.astro]
+command = "/usr/local/bin/astro-mcp"
+args = []
+enabled = true
+tier_min = "nano"
+
+[plugins.astro.env]
+APEX_ASTRO_DATA_DIR = "/var/lib/apex-astro"
+RUST_LOG = "info"
