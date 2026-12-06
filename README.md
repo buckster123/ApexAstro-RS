@@ -1,8 +1,8 @@
 <div align="center">
 
-<!-- Banner slot ready for Imaginarium-RS (`assets/banner.png`) -->
+<img src="assets/banner.jpg" alt="ApexAstro-RS" width="100%">
 
-# 🔭 ApexAstro-RS
+# ApexAstro-RS
 
 ### An Agent-First, Pure-Rust Astronomical & Scientific Anomaly Discovery Engine
 
