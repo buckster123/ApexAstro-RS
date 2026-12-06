@@ -185,8 +185,8 @@ fn cmd_triage_demo(data_dir: &Path, out_dir: Option<PathBuf>, as_json: bool) -> 
     let mut sci_px = Vec::with_capacity(sz * sz);
     for y in 0..sz {
         for x in 0..sz {
-            let noise_ref = (((x * 17 + y * 31) as f64).sin()) * 2.2;
-            let noise_sci = (((x * 29 + y * 43 + 7) as f64).cos()) * 2.2;
+            let noise_ref = synthetic_sky_noise(x as u64, y as u64, 0xA570_0001) * 2.2;
+            let noise_sci = synthetic_sky_noise(x as u64, y as u64, 0xA570_0002) * 2.2;
             let star_r2 = (x as f64 - 14.0).powi(2) + (y as f64 - 16.0).powi(2);
             let host = 280.0 * (-star_r2 / 6.0).exp();
             let tr_r2 = (x as f64 - 24.0).powi(2) + (y as f64 - 24.0).powi(2);
@@ -429,4 +429,22 @@ async fn cmd_scan_fink(
         );
     }
     Ok(())
+}
+
+/// Deterministic zero-mean pseudo-Gaussian sky noise (`~N(0, 1)`) via SplitMix64.
+fn synthetic_sky_noise(x: u64, y: u64, seed: u64) -> f64 {
+    let mut sum = 0.0;
+    for k in 0..4u64 {
+        let mut z = x
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(y.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            .wrapping_add(seed.wrapping_mul(0x94D0_49BB_1331_11EB))
+            .wrapping_add(k.wrapping_mul(0x2545_F491_4F6C_DD1D));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let u = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        sum += u;
+    }
+    (sum - 2.0) * 1.7320508075688772
 }
