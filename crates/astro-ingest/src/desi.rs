@@ -59,6 +59,38 @@ impl DesiCutoutFetcher {
             ),
         })
     }
+
+    /// Fetch a batch of archival DESI cutouts with polite pacing (avoids legacysurvey.org HTTP 429
+    /// burst rate-limiting, with one automatic retry on 429), returning all parsed cutouts plus
+    /// honest diagnostics for any failed coordinates.
+    pub async fn fetch_fits_batch(
+        &self,
+        targets: &[(String, SkyCoord)],
+        size_px: u32,
+        pixscale_arcsec: f64,
+    ) -> (Vec<(String, SkyCoord, FitsImage)>, Vec<HonestDiagnostic>) {
+        use std::time::Duration;
+
+        let mut ok = Vec::new();
+        let mut diags = Vec::new();
+        for (idx, (label, coord)) in targets.iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+            }
+            match self.fetch_fits(*coord, size_px, pixscale_arcsec).await {
+                Ok(fits) => ok.push((label.clone(), *coord, fits)),
+                Err(d) if d.http_status == Some(429) => {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    match self.fetch_fits(*coord, size_px, pixscale_arcsec).await {
+                        Ok(fits) => ok.push((label.clone(), *coord, fits)),
+                        Err(d2) => diags.push(d2),
+                    }
+                }
+                Err(d) => diags.push(d),
+            }
+        }
+        (ok, diags)
+    }
 }
 
 #[cfg(test)]

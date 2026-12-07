@@ -41,6 +41,61 @@ impl Default for TripletOptions {
     }
 }
 
+/// Compact metadata returned alongside a saved single-frame archival cutout PNG.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CutoutPngMetadata {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub median: f64,
+    pub sigma: f64,
+}
+
+/// Render a single 2D archival cutout (e.g. DESI Legacy / Hubble) to a VLM-ready PNG
+/// with arcsinh stretch, target reticle, and N/E orientation compass.
+pub fn render_cutout_png(
+    image: &Image2D,
+    output_path: impl AsRef<Path>,
+    options: &TripletOptions,
+) -> Result<CutoutPngMetadata> {
+    let panel_sz = options.panel_size.max(32);
+    let border = 4u32;
+    let total = panel_sz + border * 2;
+    let mut canvas = RgbImage::from_pixel(total, total, Rgb([20, 24, 34]));
+    let panel = render_single_panel(image, panel_sz, options, ColorMap::Grayscale);
+    for y in 0..panel_sz {
+        for x in 0..panel_sz {
+            canvas.put_pixel(border + x, border + y, *panel.get_pixel(x, y));
+        }
+    }
+    if options.annotate {
+        draw_reticle(&mut canvas, border + panel_sz / 2, border + panel_sz / 2);
+        draw_compass(&mut canvas, border + 10, border + panel_sz - 12);
+    }
+    if let Some(parent) = output_path.as_ref().parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create cutout directory {}", parent.display())
+            })?;
+        }
+    }
+    canvas.save(output_path.as_ref()).with_context(|| {
+        format!(
+            "failed to save cutout PNG to {}",
+            output_path.as_ref().display()
+        )
+    })?;
+
+    let stats = robust_stats(&image.finite_valid_values());
+    Ok(CutoutPngMetadata {
+        path: output_path.as_ref().display().to_string(),
+        width: total,
+        height: total,
+        median: (stats.median * 10_000.0).round() / 10_000.0,
+        sigma: (stats.sigma * 10_000.0).round() / 10_000.0,
+    })
+}
+
 /// Compact metadata returned alongside the saved triplet PNG path (never raw pixels).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TripletMetadata {

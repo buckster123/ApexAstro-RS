@@ -5,11 +5,16 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Layer 1 continuous Rust triage engine: declarative anomaly policies, single-transit/wavelet light-curve scoring, cutout SNR & cosmic-ray heuristics, and tier-aware ONNX hook."
+description = "Layer 1 continuous Rust triage engine: declarative anomaly policies, single-transit/wavelet light-curve scoring, cutout SNR & cosmic-ray heuristics, morphological embedding miner, and tier-aware ONNX Runtime inference."
+
+[features]
+default = []
+onnx = ["dep:ort"]
 
 [dependencies]
 anyhow.workspace = true
 astro-core.workspace = true
+ort = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

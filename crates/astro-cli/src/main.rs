@@ -6,16 +6,20 @@ use std::sync::Arc;
 use anyhow::Result;
 use astro_core::fits::encode_fits_f32;
 use astro_core::{
-    render_triplet_png, AuxResponse, CandidateFilter, CandidatePacket, CandidateStore, DomainTag,
-    Epoch, HardwareTier, Image2D, NextAction, SignalModality, SkyCoord, TimeSeries, TripletOptions,
+    build_morning_digest, export_candidates_jsonl, render_cutout_png, render_triplet_png,
+    AuxResponse, CandidateFilter, CandidatePacket, CandidateStore, DomainTag, Epoch, HardwareTier,
+    Image2D, NextAction, SignalModality, SkyCoord, TimeSeries, TripletOptions,
 };
 use astro_ingest::{
-    assess_taurid_swarm, crossmatch_all, parse_lightcurve_csv, AstroHttpClient,
+    assess_taurid_swarm, crossmatch_all, parse_lightcurve_csv, AstroHttpClient, DesiCutoutFetcher,
     FinkTransientConnector, IngestSource, MastTessConnector, MpcNeocpConnector,
 };
 use astro_mcp::{serve_stdio, AstroMcpContext};
 use astro_sandbox::{probe_sandbox, SandboxConfig};
-use astro_triage::{score_cutout_pair, score_timeseries, TriagePolicy};
+use astro_triage::{
+    resolve_cutout_embedder, score_cutout_pair, score_timeseries, CutoutAnomalyMiner, CutoutSample,
+    OnnxModelConfig, TriagePolicy,
+};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
@@ -108,6 +112,28 @@ enum Commands {
         #[arg(long)]
         csv: PathBuf,
     },
+    /// Mine archival DESI Legacy cutouts with Layer 1 morphology / ONNX embeddings to surface mergers & lenses
+    MineDesi {
+        /// Semicolon-separated list of `label:ra,dec` or `ra,dec` targets (defaults to a curated galaxy/merger test field)
+        #[arg(long)]
+        coords: Option<String>,
+        /// Cutout pixel width/height (default 96)
+        #[arg(long, default_value_t = 96)]
+        size: u32,
+        /// Number of top anomalies to render as PNG cutouts
+        #[arg(long, default_value_t = 3)]
+        render_top: usize,
+    },
+    /// Generate a Morning Discovery Digest (Markdown + JSONL export) from the local SQLite triage queue
+    Digest {
+        #[arg(long, default_value_t = 0.45)]
+        min_surprise: f64,
+        #[arg(long, default_value_t = 5)]
+        per_domain: usize,
+        /// Optional output Markdown path (defaults to <data_dir>/digests/digest-YYYY-MM-DD.md)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -154,6 +180,16 @@ async fn main() -> Result<()> {
             limit,
         } => cmd_tic(ra, dec, radius_arcsec, limit, cli.json).await,
         Commands::InspectLc { csv } => cmd_inspect_lc(&csv, cli.json),
+        Commands::MineDesi {
+            coords,
+            size,
+            render_top,
+        } => cmd_mine_desi(&data_dir, coords.as_deref(), size, render_top, cli.json).await,
+        Commands::Digest {
+            min_surprise,
+            per_domain,
+            out,
+        } => cmd_digest(&data_dir, min_surprise, per_domain, out, cli.json),
     }
 }
 
@@ -651,6 +687,219 @@ fn cmd_inspect_lc(csv_path: &Path, as_json: bool) -> Result<()> {
                 d.num_points
             );
         }
+    }
+    Ok(())
+}
+
+async fn cmd_mine_desi(
+    data_dir: &Path,
+    coords_arg: Option<&str>,
+    size_px: u32,
+    render_top: usize,
+    as_json: bool,
+) -> Result<()> {
+    // Curated public DESI DR10 test field if --coords is omitted:
+    // mix of regular elliptical/spiral galaxies + iconic interacting merger pair (Arp 240 / NGC 5257-58)
+    let targets: Vec<(String, SkyCoord)> = match coords_arg {
+        Some(spec) => {
+            let mut out = Vec::new();
+            for (i, part) in spec
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .enumerate()
+            {
+                let (label, pair) = match part.split_once(':') {
+                    Some((lbl, rest)) => (lbl.trim().to_string(), rest.trim()),
+                    None => (format!("DESI-{:02}", i + 1), part),
+                };
+                let (ra_s, dec_s) = pair
+                    .split_once(',')
+                    .ok_or_else(|| anyhow::anyhow!("invalid coord '{part}' (expected ra,dec)"))?;
+                let coord = SkyCoord::new(ra_s.trim().parse()?, dec_s.trim().parse()?)?;
+                out.push((label, coord));
+            }
+            out
+        }
+        None => vec![
+            (
+                "SDSS-Host-ZTF26acibmps".into(),
+                SkyCoord::new(120.75171, 25.48065)?,
+            ),
+            ("M87-Core".into(), SkyCoord::new(187.70593, 12.39112)?),
+            (
+                "Arp240-NGC5257-Merger".into(),
+                SkyCoord::new(204.9706, 0.8400)?,
+            ),
+            (
+                "NGC4486A-Elliptical".into(),
+                SkyCoord::new(187.7405, 12.2203)?,
+            ),
+            ("COSMOS-Field-Ref".into(), SkyCoord::new(150.1191, 2.2058)?),
+        ],
+    };
+
+    let client = AstroHttpClient::new(25)?;
+    let fetcher = DesiCutoutFetcher::new(client, "ls-dr10");
+    let (fetched, diagnostics) = fetcher.fetch_fits_batch(&targets, size_px, 0.262).await;
+    anyhow::ensure!(
+        !fetched.is_empty(),
+        "failed to fetch any DESI Legacy cutouts ({} diagnostic(s))",
+        diagnostics.len()
+    );
+
+    let samples: Vec<CutoutSample> = fetched
+        .iter()
+        .map(|(label, coord, fits)| CutoutSample {
+            id: label.clone(),
+            coord: Some(*coord),
+            image: fits.image.clone(),
+        })
+        .collect();
+
+    let tier = HardwareTier::from_env();
+    let onnx_cfg = OnnxModelConfig::default_clip_path(data_dir);
+    let (embedder, selection) = resolve_cutout_embedder(tier, Some(&onnx_cfg));
+    let miner = CutoutAnomalyMiner::new(embedder.as_ref());
+    let ranked = miner.mine_batch(&samples)?;
+
+    let store = CandidateStore::open(data_dir.join("candidates.db"))?;
+    let artifacts_dir = data_dir.join("artifacts");
+    let mut rendered = Vec::new();
+
+    for (idx, item) in ranked.iter().enumerate() {
+        let mut arts = Vec::new();
+        if idx < render_top {
+            if let Some(sample) = samples.iter().find(|s| s.id == item.id) {
+                let safe: String = item
+                    .id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
+                let out_path = artifacts_dir.join(format!("{safe}_cutout.png"));
+                let meta = render_cutout_png(&sample.image, &out_path, &TripletOptions::default())?;
+                rendered.push(meta.path.clone());
+                arts.push(meta.path);
+            }
+        }
+        let mut pkt = CandidatePacket::new(
+            item.id.clone(),
+            "desi_legacy_miner",
+            DomainTag::ArchivalCutoutAnomaly,
+            SignalModality::Image2d,
+            Epoch::now(),
+            item.score.clone(),
+            format!(
+                "DESI cutout {} (A={:.2}, G={:.2}, e={:.2}, dist={:.3}, flags={:?})",
+                item.id,
+                item.morphology.asymmetry,
+                item.morphology.gini,
+                item.morphology.ellipticity,
+                item.cosine_distance_to_centroid,
+                item.score.flags
+            ),
+        )
+        .with_coord(item.coord);
+        pkt.artifact_paths = arts;
+        pkt.metrics = serde_json::to_value(&item.morphology)?;
+        store.upsert(&pkt)?;
+    }
+
+    if as_json {
+        let env = AuxResponse::ok(
+            format!(
+                "Mined {}/{} DESI cutouts via {}",
+                fetched.len(),
+                targets.len(),
+                selection.active_backend
+            ),
+            json!({
+                "embedder": selection,
+                "mined": ranked,
+                "rendered_artifacts": rendered,
+                "diagnostics": diagnostics,
+            }),
+            Vec::new(),
+        );
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!(
+            "DESI Legacy Cutout Miner ({}/{} fetched, backend={}):",
+            fetched.len(),
+            targets.len(),
+            selection.active_backend
+        );
+        println!("  Note: {}", selection.note);
+        for item in &ranked {
+            println!(
+                "  [surprise={:.3} dist={:.3}] {:24} A={:.2} G={:.2} e={:.2} m1={:.2} {:?}",
+                item.score.surprise,
+                item.cosine_distance_to_centroid,
+                item.id,
+                item.morphology.asymmetry,
+                item.morphology.gini,
+                item.morphology.ellipticity,
+                item.morphology.fourier_m1,
+                item.score.flags
+            );
+        }
+        for p in &rendered {
+            println!("  Rendered PNG: {p}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_digest(
+    data_dir: &Path,
+    min_surprise: f64,
+    per_domain: usize,
+    out: Option<PathBuf>,
+    as_json: bool,
+) -> Result<()> {
+    let store = CandidateStore::open(data_dir.join("candidates.db"))?;
+    let cands = store.poll(&CandidateFilter {
+        limit: Some(100),
+        min_surprise: Some(min_surprise),
+        domain: None,
+        source: None,
+    })?;
+    let mut report = build_morning_digest(cands.clone(), min_surprise, per_domain);
+
+    let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let md_path = out.unwrap_or_else(|| data_dir.join("digests").join(format!("digest-{day}.md")));
+    if let Some(parent) = md_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(&md_path, &report.markdown)?;
+    report.saved_path = Some(md_path.display().to_string());
+
+    let export_path = data_dir
+        .join("exports")
+        .join(format!("candidates-{day}.jsonl"));
+    export_candidates_jsonl(&cands, &export_path)?;
+
+    if as_json {
+        let env = AuxResponse::ok(
+            format!(
+                "Morning Discovery Digest written to {} ({} candidates, {} sections)",
+                md_path.display(),
+                report.total_candidates,
+                report.sections.len()
+            ),
+            json!({
+                "digest": report,
+                "jsonl_export": export_path.display().to_string(),
+            }),
+            Vec::new(),
+        );
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!("{}", report.markdown);
+        println!("Saved digest : {}", md_path.display());
+        println!("JSONL export : {}", export_path.display());
     }
     Ok(())
 }

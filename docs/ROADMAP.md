@@ -30,10 +30,11 @@ Tracking our progress from initial scaffold to autonomous, self-evolving cosmic 
 
 ---
 
-## Phase 3 — Layer 1 ONNX Triage Engine
-- [ ] Optional `onnx` Cargo feature in `astro-triage` using `ort` (gated cleanly by `APEX_TIER=standard|pro|titan` so `nano`/`micro` Pis stay featherweight).
-- [ ] Archival "Discarded Cutout" Miner: CLIP / DINOv2 / autoencoder embeddings over DESI & Hubble cutouts to surface gravitational lenses, mergers, and low-surface-brightness anomalies.
-- [ ] Parquet export for local candidate light curves so `astro-sandbox` scripts operate zero-copy on disk.
+## Phase 3 — Layer 1 ONNX Triage Engine & Archival Cutout Miner ✅ Shipped
+- [x] Optional `onnx` Cargo feature in `astro-triage` / `astro-mcp` / `astro-cli` using `ort = "=2.0.0-rc.10"` (`load-dynamic`), gated cleanly by `APEX_TIER=standard|pro|titan` so `nano`/`micro` Pis stay featherweight with zero C++ deps.
+- [x] Pure-Rust 16-D astronomical morphology embedder (`MorphologyEmbedder`: Concentration, Asymmetry, Smoothness/Clumpiness, Lotz+2004 Gini, M20, Ellipticity, azimuthal Fourier `m=1`/`m=2` arc modes) + unsupervised `CutoutAnomalyMiner` (centroid + k-NN cosine distance).
+- [x] Archival DESI Legacy Cutout Miner (`apex-astro mine-desi`, `astro_mine_cutouts`) with polite rate-limit pacing, single-cutout VLM PNG rendering (`render_cutout_png`), and SQLite persistence — proven live separating interacting merger `Arp 240 / NGC 5257` (`A=0.50`) from giant elliptical `M87` (`A=0.02`).
+- [x] Morning Discovery Digest (`apex-astro digest`, `astro_morning_digest`) generating grouped Markdown briefings + zero-copy JSONL exports for `astro-sandbox`.
 
 ---
 

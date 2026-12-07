@@ -60,6 +60,8 @@ All tool responses serialize as a deterministic JSON envelope (`astro_core::AuxR
 | `astro_register_detector` | `name` | `version`, `min_cutout_snr`, `max_cosmic_ray_sharpness`, `min_transit_dip_sigma`, `min_transit_points`, `min_surprise_emit`, `enable_local_onnx` | Validate and persist a declarative TOML Layer 1 triage policy under `<data_dir>/policies/`. |
 | `astro_inspect_fink_object` | `object_id` | `panel_size` (64–512, default `192`) | Fetch live `Science`/`Template`/`Difference` stamps from Fink for a ZTF `objectId`, run Layer 1 PSF-vs-cosmic-ray triage, and render a real VLM triplet PNG. |
 | `astro_scan_mpc_neocp` | *(none)* | `limit` (1–50, default `10`), `persist` (bool, default `true`) | Poll the live Minor Planet Center NEO Confirmation Page (`neocp.txt`), score unconfirmed NEOs, and flag Taurid-stream aligned candidates. |
+| `astro_mine_cutouts` | `targets[]` (`{id?, ra_deg, dec_deg}`) | `size_px` (32–256), `render_top` (0–10), `persist` (bool) | Fetch live DESI Legacy FITS cutouts with polite pacing, embed via tier-aware ONNX or pure-Rust CAS/Gini/M20 morphology, rank unsupervised outliers, render PNGs, and persist anomalies. |
+| `astro_morning_digest` | *(none)* | `min_surprise` (default `0.45`), `per_domain_limit` (default `5`), `save` (bool) | Generate a domain-grouped Markdown Morning Discovery Digest + zero-copy JSONL export from the local SQLite triage queue. |
 
 ---
 

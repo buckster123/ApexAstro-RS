@@ -4,14 +4,19 @@ use std::sync::Arc;
 
 use astro_core::fits::read_fits_2d;
 use astro_core::{
-    render_triplet_png, AuxResponse, CandidateFilter, CandidateStore, HonestDiagnostic, NextAction,
-    SkyCoord, TimeSeries, TripletOptions,
+    build_morning_digest, export_candidates_jsonl, render_cutout_png, render_triplet_png,
+    AuxResponse, CandidateFilter, CandidatePacket, CandidateStore, DomainTag, Epoch,
+    HonestDiagnostic, NextAction, SignalModality, SkyCoord, TimeSeries, TripletOptions,
 };
 use astro_ingest::{
-    assess_taurid_swarm, crossmatch_all, FinkTransientConnector, MpcNeocpConnector, NoveltyVerdict,
+    assess_taurid_swarm, crossmatch_all, DesiCutoutFetcher, FinkTransientConnector,
+    MpcNeocpConnector, NoveltyVerdict,
 };
 use astro_sandbox::{run_python_script, SandboxConfig};
-use astro_triage::{score_cutout_pair, score_timeseries, PolicyStore, TriagePolicy};
+use astro_triage::{
+    resolve_cutout_embedder, score_cutout_pair, score_timeseries, CutoutAnomalyMiner, CutoutSample,
+    OnnxModelConfig, PolicyStore, TriagePolicy,
+};
 use serde_json::{json, Value};
 
 use crate::{tools, AstroMcpContext};
@@ -114,6 +119,8 @@ async fn route(
         "astro_register_detector" => tool_register_detector(args, &ctx),
         "astro_inspect_fink_object" => tool_inspect_fink_object(args, &ctx).await,
         "astro_scan_mpc_neocp" => tool_scan_mpc_neocp(args, &ctx).await,
+        "astro_mine_cutouts" => tool_mine_cutouts(args, &ctx).await,
+        "astro_morning_digest" => tool_morning_digest(args, &ctx),
         other => Err((-32601, format!("unknown tool: {other}"))),
     }
 }
@@ -556,6 +563,205 @@ async fn tool_scan_mpc_neocp(args: &Value, ctx: &AstroMcpContext) -> Result<Valu
     Ok(serde_json::to_value(env).unwrap_or_default())
 }
 
+async fn tool_mine_cutouts(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
+    let raw_targets = args["targets"].as_array().ok_or_else(|| {
+        (
+            -32602,
+            "targets (array of {id?, ra_deg, dec_deg}) is required".to_string(),
+        )
+    })?;
+    if raw_targets.is_empty() {
+        return Err((-32602, "targets array must not be empty".to_string()));
+    }
+
+    let mut targets = Vec::with_capacity(raw_targets.len().min(32));
+    for (idx, item) in raw_targets.iter().take(32).enumerate() {
+        let ra = item["ra_deg"]
+            .as_f64()
+            .ok_or_else(|| (-32602, format!("target[{idx}] missing ra_deg")))?;
+        let dec = item["dec_deg"]
+            .as_f64()
+            .ok_or_else(|| (-32602, format!("target[{idx}] missing dec_deg")))?;
+        let coord = SkyCoord::new(ra, dec).map_err(|e| (-32602, e.to_string()))?;
+        let label = item["id"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("DESI-{:02}", idx + 1));
+        targets.push((label, coord));
+    }
+
+    let size_px = args["size_px"].as_u64().unwrap_or(96).clamp(32, 256) as u32;
+    let render_top = args["render_top"].as_u64().unwrap_or(3).min(10) as usize;
+    let persist = args["persist"].as_bool().unwrap_or(true);
+
+    let fetcher = DesiCutoutFetcher::new(ctx.http.clone(), "ls-dr10");
+    let (fetched, diagnostics) = fetcher.fetch_fits_batch(&targets, size_px, 0.262).await;
+    if fetched.is_empty() {
+        let first = diagnostics.first().cloned().unwrap_or(HonestDiagnostic {
+            upstream: "desi_legacy_cutout".into(),
+            http_status: None,
+            root_cause: "no DESI cutouts could be fetched".into(),
+            retry_after_secs: Some(30),
+            fallback_hint: None,
+        });
+        let env = AuxResponse::blocked(
+            "Archival cutout mining blocked: no DESI cutouts fetched",
+            json!({ "requested": targets.len(), "fetched": 0 }),
+            first,
+            Vec::new(),
+        );
+        return Ok(serde_json::to_value(env).unwrap_or_default());
+    }
+
+    let samples: Vec<CutoutSample> = fetched
+        .iter()
+        .map(|(label, coord, fits)| CutoutSample {
+            id: label.clone(),
+            coord: Some(*coord),
+            image: fits.image.clone(),
+        })
+        .collect();
+
+    let onnx_cfg = OnnxModelConfig::default_clip_path(&ctx.data_dir);
+    let (embedder, selection) = resolve_cutout_embedder(ctx.tier, Some(&onnx_cfg));
+    let miner = CutoutAnomalyMiner::new(embedder.as_ref());
+    let ranked = miner
+        .mine_batch(&samples)
+        .map_err(|e| (-32603, e.to_string()))?;
+
+    let mut rendered_paths = Vec::new();
+    let store = if persist {
+        Some(CandidateStore::open(ctx.db_path()).map_err(|e| (-32603, e.to_string()))?)
+    } else {
+        None
+    };
+
+    for (idx, item) in ranked.iter().enumerate() {
+        let mut artifact_paths = Vec::new();
+        if idx < render_top {
+            if let Some(sample) = samples.iter().find(|s| s.id == item.id) {
+                let safe: String = item
+                    .id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
+                let out_path = ctx.artifacts_dir().join(format!("{safe}_cutout.png"));
+                if let Ok(meta) =
+                    render_cutout_png(&sample.image, &out_path, &TripletOptions::default())
+                {
+                    rendered_paths.push(meta.path.clone());
+                    artifact_paths.push(meta.path);
+                }
+            }
+        }
+        if let Some(st) = &store {
+            let mut pkt = CandidatePacket::new(
+                item.id.clone(),
+                "desi_legacy_miner",
+                DomainTag::ArchivalCutoutAnomaly,
+                SignalModality::Image2d,
+                Epoch::now(),
+                item.score.clone(),
+                format!(
+                    "DESI cutout {} (A={:.2}, G={:.2}, e={:.2}, dist={:.3}, flags={:?})",
+                    item.id,
+                    item.morphology.asymmetry,
+                    item.morphology.gini,
+                    item.morphology.ellipticity,
+                    item.cosine_distance_to_centroid,
+                    item.score.flags
+                ),
+            )
+            .with_coord(item.coord);
+            pkt.artifact_paths = artifact_paths;
+            pkt.metrics = serde_json::to_value(&item.morphology).unwrap_or_default();
+            st.upsert(&pkt).map_err(|e| (-32603, e.to_string()))?;
+        }
+    }
+
+    let mut next_actions = Vec::new();
+    if let Some(top) = ranked.first() {
+        if let Some(coord) = top.coord {
+            next_actions.push(NextAction::new(
+                "astro_crossmatch_all",
+                json!({ "ra_deg": coord.ra_deg, "dec_deg": coord.dec_deg, "radius_arcsec": 15.0 }),
+                format!(
+                    "Cross-match top archival morphology outlier {} against SIMBAD & Gaia DR3.",
+                    top.id
+                ),
+            ));
+        }
+    }
+
+    let summary = format!(
+        "Mined {}/{} DESI Legacy cutouts via '{}' (top outlier: {}, surprise={:.3})",
+        fetched.len(),
+        targets.len(),
+        selection.active_backend,
+        ranked.first().map(|r| r.id.as_str()).unwrap_or("none"),
+        ranked.first().map(|r| r.score.surprise).unwrap_or(0.0)
+    );
+    let data = json!({
+        "embedder": selection,
+        "mined": ranked,
+        "rendered_artifacts": rendered_paths,
+        "persisted": persist,
+    });
+    let env = if diagnostics.is_empty() {
+        AuxResponse::ok(summary, data, next_actions)
+    } else {
+        AuxResponse::partial(summary, data, diagnostics, next_actions)
+    };
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
+fn tool_morning_digest(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
+    let min_surprise = args["min_surprise"].as_f64().unwrap_or(0.45);
+    let per_domain_limit = args["per_domain_limit"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
+    let save = args["save"].as_bool().unwrap_or(true);
+
+    let store = CandidateStore::open(ctx.db_path()).map_err(|e| (-32603, e.to_string()))?;
+    let cands = store
+        .poll(&CandidateFilter {
+            limit: Some(100),
+            min_surprise: Some(min_surprise),
+            domain: None,
+            source: None,
+        })
+        .map_err(|e| (-32603, e.to_string()))?;
+
+    let mut report = build_morning_digest(cands.clone(), min_surprise, per_domain_limit);
+    let mut jsonl_path = None;
+    if save {
+        let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let digest_dir = ctx.data_dir.join("digests");
+        std::fs::create_dir_all(&digest_dir).map_err(|e| (-32603, e.to_string()))?;
+        let md_path = digest_dir.join(format!("digest-{day}.md"));
+        std::fs::write(&md_path, &report.markdown).map_err(|e| (-32603, e.to_string()))?;
+        report.saved_path = Some(md_path.display().to_string());
+
+        let export_path = ctx
+            .data_dir
+            .join("exports")
+            .join(format!("candidates-{day}.jsonl"));
+        if export_candidates_jsonl(&cands, &export_path).is_ok() {
+            jsonl_path = Some(export_path.display().to_string());
+        }
+    }
+
+    let summary = format!(
+        "Morning Discovery Digest generated: {} candidate(s) across {} domain section(s)",
+        report.total_candidates,
+        report.sections.len()
+    );
+    let env = AuxResponse::ok(
+        summary,
+        json!({ "digest": report, "jsonl_export": jsonl_path }),
+        Vec::new(),
+    );
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,7 +778,7 @@ mod tests {
         assert!(ping["result"].is_object());
 
         let list = tools_list(&json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}));
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
 
         let dir = tempdir().unwrap();
         let ctx = Arc::new(AstroMcpContext::with_data_dir(dir.path().to_path_buf()).unwrap());

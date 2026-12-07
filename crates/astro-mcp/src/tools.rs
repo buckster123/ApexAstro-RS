@@ -111,5 +111,42 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "astro_mine_cutouts",
+            "description": "Unsupervised archival cutout miner (Phase 3): fetches live DESI Legacy FITS cutouts for a list of sky coordinates (or scans a local FITS directory), embeds each cutout via tier-aware ONNX or pure-Rust CAS/Gini/M20 morphology, ranks outliers, renders PNGs for top anomalies, and persists them to SQLite.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "targets": {
+                        "type": "array",
+                        "description": "Array of {id?, ra_deg, dec_deg} targets to fetch from DESI Legacy Survey DR10",
+                        "items": {
+                            "type": "object",
+                            "required": ["ra_deg", "dec_deg"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "ra_deg": { "type": "number" },
+                                "dec_deg": { "type": "number" }
+                            }
+                        }
+                    },
+                    "size_px": { "type": "integer", "minimum": 32, "maximum": 256, "default": 96 },
+                    "render_top": { "type": "integer", "minimum": 0, "maximum": 10, "default": 3 },
+                    "persist": { "type": "boolean", "default": true }
+                }
+            }
+        }),
+        json!({
+            "name": "astro_morning_digest",
+            "description": "Generate a grouped Morning Discovery Digest (Markdown + structured sections) from the local SQLite triage queue across optical transients, Taurid/MPC NEOs, TESS dips, and archival cutout anomalies, optionally saving it to disk and exporting JSONL for astro-sandbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "min_surprise": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.45 },
+                    "per_domain_limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
+                    "save": { "type": "boolean", "default": true }
+                }
+            }
+        }),
     ]
 }
