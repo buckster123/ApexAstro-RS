@@ -18,6 +18,7 @@ pub const DEFAULT_ALLOWED_HOSTS: &[&str] = &[
     "simbad.harvard.edu",
     "vizier.cds.unistra.fr",
     "tapvizier.cds.unistra.fr",
+    "dc.g-vo.org",
     "gea.esac.esa.int",
     "mast.stsci.edu",
     "www.legacysurvey.org",

@@ -19,7 +19,7 @@ pub fn all_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "astro_crossmatch_all",
-            "description": "Parallel cone-search across SIMBAD TAP and VizieR Gaia DR3 TAP. Returns separation-sorted matches, a novelty verdict, honest upstream diagnostics, and follow-up affordances.",
+            "description": "Parallel cone-search across SIMBAD TAP (CDS/Harvard failover) and Gaia DR3 TAP (GAVO/ESA/VizieR failover) with ORDER BY DISTANCE ASC. Returns separation-sorted matches, novelty verdict, honest diagnostics, and follow-up affordances.",
             "inputSchema": {
                 "type": "object",
                 "required": ["ra_deg", "dec_deg"],
@@ -54,7 +54,8 @@ pub fn all_tool_schemas() -> Vec<Value> {
                     "reference_fits": { "type": "string", "description": "Path to 2D Reference FITS file" },
                     "difference_fits": { "type": "string", "description": "Optional path to pre-computed Difference FITS file" },
                     "output_name": { "type": "string", "description": "Optional output PNG filename under artifacts/" },
-                    "panel_size": { "type": "integer", "minimum": 64, "maximum": 512, "default": 192 }
+                    "panel_size": { "type": "integer", "minimum": 64, "maximum": 512, "default": 192 },
+                    "inline_image": { "type": "boolean", "default": false, "description": "Attach rendered PNG inline for direct multimodal VLM inspection" }
                 }
             }
         }),
@@ -99,7 +100,9 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 "required": ["object_id"],
                 "properties": {
                     "object_id": { "type": "string", "description": "ZTF alert objectId (e.g. ZTF26acibmps)" },
-                    "panel_size": { "type": "integer", "minimum": 64, "maximum": 512, "default": 192 }
+                    "panel_size": { "type": "integer", "minimum": 64, "maximum": 512, "default": 192 },
+                    "persist": { "type": "boolean", "default": true, "description": "Upsert inspected object into local SQLite triage queue" },
+                    "inline_image": { "type": "boolean", "default": false, "description": "Attach rendered triplet PNG inline for direct multimodal VLM inspection" }
                 }
             }
         }),
@@ -147,7 +150,8 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 "properties": {
                     "min_surprise": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.45 },
                     "per_domain_limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
-                    "save": { "type": "boolean", "default": true }
+                    "save": { "type": "boolean", "default": true },
+                    "include_raw": { "type": "boolean", "default": false, "description": "Include full raw CandidatePacket arrays alongside compact sections & Markdown" }
                 }
             }
         }),
@@ -166,7 +170,8 @@ pub fn all_tool_schemas() -> Vec<Value> {
                     "freq_start_mhz": { "type": "number", "default": 143.0 },
                     "freq_step_mhz": { "type": "number", "default": 0.005 },
                     "time_step_secs": { "type": "number", "default": 0.25 },
-                    "output_name": { "type": "string", "default": "waterfall.png" }
+                    "output_name": { "type": "string", "default": "waterfall.png" },
+                    "inline_image": { "type": "boolean", "default": false, "description": "Attach rendered waterfall PNG inline for direct multimodal VLM inspection" }
                 }
             }
         }),

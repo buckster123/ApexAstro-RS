@@ -55,11 +55,11 @@ pub async fn crossmatch_all(
     radius_arcsec: f64,
 ) -> CrossmatchReport {
     let radius = radius_arcsec.clamp(0.5, 120.0);
-    let catalogs_queried = vec!["SIMBAD".to_string(), "VizieR_GaiaDR3".to_string()];
+    let catalogs_queried = vec!["SIMBAD".to_string(), "GaiaDR3".to_string()];
 
     let (simbad_res, gaia_res) = tokio::join!(
         query_simbad_tap(client, coord, radius),
-        query_vizier_gaia_tap(client, coord, radius),
+        query_gaia_dr3_tap(client, coord, radius),
     );
 
     let mut matches = Vec::new();
@@ -76,7 +76,7 @@ pub async fn crossmatch_all(
 
     match gaia_res {
         Ok(mut m) => {
-            succeeded.push("VizieR_GaiaDR3".to_string());
+            succeeded.push("GaiaDR3".to_string());
             matches.append(&mut m);
         }
         Err(d) => diagnostics.push(d),
@@ -145,16 +145,52 @@ pub fn classify_verdict(matches: &[CatalogMatch], succeeded_catalogs: usize) -> 
     }
 }
 
+/// Build distance-sorted SIMBAD ADQL cone search (`ORDER BY dist_deg ASC` so
+/// crowded fields never evict the target itself when widening the search radius).
+pub fn build_simbad_adql(coord: SkyCoord, radius_arcsec: f64) -> String {
+    let radius_deg = radius_arcsec / 3600.0;
+    format!(
+        "SELECT TOP 10 main_id, otype_txt, ra, dec, \
+         DISTANCE(POINT('ICRS', ra, dec), POINT('ICRS', {:.6}, {:.6})) AS dist_deg \
+         FROM basic \
+         WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.6}, {:.6}, {:.6})) \
+         ORDER BY dist_deg ASC",
+        coord.ra_deg, coord.dec_deg, coord.ra_deg, coord.dec_deg, radius_deg
+    )
+}
+
+/// Build distance-sorted Gaia DR3 ADQL cone search for GAVO / ESA (`gaia.dr3lite` or `gaiadr3.gaia_source`).
+pub fn build_gaia_adql(table: &str, coord: SkyCoord, radius_arcsec: f64) -> String {
+    let radius_deg = radius_arcsec / 3600.0;
+    format!(
+        "SELECT TOP 10 source_id, ra, dec, phot_g_mean_mag, \
+         DISTANCE(POINT('ICRS', ra, dec), POINT('ICRS', {:.6}, {:.6})) AS dist_deg \
+         FROM {table} \
+         WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.6}, {:.6}, {:.6})) \
+         ORDER BY dist_deg ASC",
+        coord.ra_deg, coord.dec_deg, coord.ra_deg, coord.dec_deg, radius_deg
+    )
+}
+
+/// Build distance-sorted VizieR Gaia DR3 ADQL cone search (`"I/355/gaiadr3"`).
+pub fn build_vizier_gaia_adql(coord: SkyCoord, radius_arcsec: f64) -> String {
+    let radius_deg = radius_arcsec / 3600.0;
+    format!(
+        "SELECT TOP 10 Source, RA_ICRS, DE_ICRS, Gmag, \
+         DISTANCE(POINT('ICRS', RA_ICRS, DE_ICRS), POINT('ICRS', {:.6}, {:.6})) AS dist_deg \
+         FROM \"I/355/gaiadr3\" \
+         WHERE 1=CONTAINS(POINT('ICRS', RA_ICRS, DE_ICRS), CIRCLE('ICRS', {:.6}, {:.6}, {:.6})) \
+         ORDER BY dist_deg ASC",
+        coord.ra_deg, coord.dec_deg, coord.ra_deg, coord.dec_deg, radius_deg
+    )
+}
+
 async fn query_simbad_tap(
     client: &AstroHttpClient,
     coord: SkyCoord,
     radius_arcsec: f64,
 ) -> Result<Vec<CatalogMatch>, HonestDiagnostic> {
-    let radius_deg = radius_arcsec / 3600.0;
-    let adql = format!(
-        "SELECT TOP 10 main_id, otype_txt, ra, dec FROM basic WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {:.6}, {:.6}, {:.6}))",
-        coord.ra_deg, coord.dec_deg, radius_deg
-    );
+    let adql = build_simbad_adql(coord, radius_arcsec);
     let encoded = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("request", "doQuery")
         .append_pair("lang", "adql")
@@ -196,31 +232,72 @@ async fn query_simbad_tap(
     }))
 }
 
-async fn query_vizier_gaia_tap(
+/// Multi-mirror Gaia DR3 TAP cone search: GAVO Heidelberg -> ESA Gaia Archive -> VizieR CDS.
+async fn query_gaia_dr3_tap(
     client: &AstroHttpClient,
     coord: SkyCoord,
     radius_arcsec: f64,
 ) -> Result<Vec<CatalogMatch>, HonestDiagnostic> {
-    let radius_deg = radius_arcsec / 3600.0;
-    let adql = format!(
-        "SELECT TOP 10 Source, RA_ICRS, DE_ICRS, Gmag FROM \"I/355/gaiadr3\" WHERE 1=CONTAINS(POINT('ICRS', RA_ICRS, DE_ICRS), CIRCLE('ICRS', {:.6}, {:.6}, {:.6}))",
-        coord.ra_deg, coord.dec_deg, radius_deg
-    );
-    let encoded = url::form_urlencoded::Serializer::new(String::new())
+    let gavo_adql = build_gaia_adql("gaia.dr3lite", coord, radius_arcsec);
+    let gavo_qs = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("REQUEST", "doQuery")
+        .append_pair("LANG", "ADQL")
+        .append_pair("FORMAT", "json")
+        .append_pair("QUERY", &gavo_adql)
+        .finish();
+
+    let esa_adql = build_gaia_adql("gaiadr3.gaia_source", coord, radius_arcsec);
+    let esa_qs = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("request", "doQuery")
         .append_pair("lang", "adql")
         .append_pair("format", "json")
-        .append_pair("query", &adql)
+        .append_pair("query", &esa_adql)
         .finish();
-    let url = format!("https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync?{encoded}");
-    let text = client
-        .get_text(
+
+    let viz_adql = build_vizier_gaia_adql(coord, radius_arcsec);
+    let viz_qs = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("request", "doQuery")
+        .append_pair("lang", "adql")
+        .append_pair("format", "json")
+        .append_pair("query", &viz_adql)
+        .finish();
+
+    let mirrors = [
+        (
+            "gavo_gaia_tap",
+            format!("https://dc.g-vo.org/tap/sync?{gavo_qs}"),
+        ),
+        (
+            "esa_gaia_tap",
+            format!("https://gea.esac.esa.int/tap-server/tap/sync?{esa_qs}"),
+        ),
+        (
             "vizier_gaia_tap",
-            &url,
-            "VizieR TAP rate-limited or unreachable; retry in 30s or try ESA Gaia Archive mirror.",
-        )
-        .await?;
-    parse_gaia_tap_json(&text, coord)
+            format!("https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync?{viz_qs}"),
+        ),
+    ];
+
+    let mut last_err = None;
+    for (label, url) in mirrors {
+        match client
+            .get_text(
+                label,
+                &url,
+                "Gaia DR3 TAP mirror unavailable; automatic failover attempted.",
+            )
+            .await
+        {
+            Ok(text) => return parse_gaia_tap_json(&text, coord),
+            Err(diag) => last_err = Some(diag),
+        }
+    }
+    Err(last_err.unwrap_or(HonestDiagnostic {
+        upstream: "gaia_dr3_tap".into(),
+        http_status: None,
+        root_cause: "all Gaia DR3 TAP mirrors failed (GAVO, ESA, VizieR)".into(),
+        retry_after_secs: Some(30),
+        fallback_hint: Some("Retry in 30s or check GAVO / ESA Gaia / VizieR status.".into()),
+    }))
 }
 
 /// Parse standard IVOA TAP JSON (`{"data": [[main_id, otype, ra, dec], ...]}`).
@@ -263,15 +340,15 @@ pub fn parse_tap_json(
     Ok(out)
 }
 
-/// Parse VizieR Gaia DR3 TAP JSON (`{"data": [[source_id, ra, dec, gmag], ...]}`).
+/// Parse Gaia DR3 TAP JSON (`{"data": [[source_id, ra, dec, gmag, ...], ...]}`).
 pub fn parse_gaia_tap_json(
     raw_json: &str,
     query: SkyCoord,
 ) -> Result<Vec<CatalogMatch>, HonestDiagnostic> {
     let val: Value = serde_json::from_str(raw_json).map_err(|e| HonestDiagnostic {
-        upstream: "VizieR_GaiaDR3".to_string(),
+        upstream: "GaiaDR3".to_string(),
         http_status: Some(200),
-        root_cause: format!("failed parsing VizieR TAP JSON: {e}"),
+        root_cause: format!("failed parsing Gaia DR3 TAP JSON: {e}"),
         retry_after_secs: None,
         fallback_hint: None,
     })?;
@@ -294,7 +371,7 @@ pub fn parse_gaia_tap_json(
         if let Ok(c) = SkyCoord::new(ra, dec) {
             let sep = (query.separation_arcsec(&c) * 1000.0).round() / 1000.0;
             out.push(CatalogMatch {
-                catalog: "VizieR_GaiaDR3".to_string(),
+                catalog: "GaiaDR3".to_string(),
                 identifier: id,
                 object_type: "Star/GaiaSource".to_string(),
                 coord: c,
@@ -337,5 +414,13 @@ mod tests {
             classify_verdict(&[], 0),
             NoveltyVerdict::InconclusiveUpstreamBlocked
         );
+
+        let m87 = SkyCoord::new(187.70593, 12.39112).unwrap();
+        let simbad_sql = build_simbad_adql(m87, 15.0);
+        assert!(simbad_sql.contains("ORDER BY dist_deg ASC"));
+        let gaia_sql = build_gaia_adql("gaia.dr3lite", m87, 15.0);
+        assert!(gaia_sql.contains("ORDER BY dist_deg ASC"));
+        let viz_sql = build_vizier_gaia_adql(m87, 15.0);
+        assert!(viz_sql.contains("ORDER BY dist_deg ASC"));
     }
 }

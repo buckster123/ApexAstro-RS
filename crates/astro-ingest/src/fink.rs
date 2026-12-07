@@ -201,15 +201,42 @@ impl FinkTransientConnector {
             "kind": kind,
             "output-format": "array",
         });
-        let text = self
+        let text = match self
             .client
             .post_json_text(
                 "fink_ztf_cutouts",
                 "https://api.ztf.fink-portal.org/api/v1/cutouts",
                 &body,
-                "Verify the ZTF objectId exists in Fink or retry in 30s.",
+                "Trying fallback api.fink-portal.org cutouts endpoint.",
             )
-            .await?;
+            .await
+        {
+            Ok(t) => t,
+            Err(_) => {
+                self.client
+                    .post_json_text(
+                        "fink_portal_cutouts",
+                        "https://api.fink-portal.org/api/v1/cutouts",
+                        &body,
+                        "Verify the ZTF objectId exists in Fink or retry in 30s.",
+                    )
+                    .await?
+            }
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed == "{}" || trimmed == "[]" {
+            return Err(HonestDiagnostic {
+                upstream: "fink_ztf_cutouts".to_string(),
+                http_status: Some(404),
+                root_cause: format!(
+                    "objectId '{object_id}' not found in Fink ZTF archive (empty {kind} cutout response)"
+                ),
+                retry_after_secs: None,
+                fallback_hint: Some(
+                    "Check that objectId is a valid ZTF alert ID (e.g. ZTF26acibmps).".into(),
+                ),
+            });
+        }
         Self::parse_cutout_array(&text, key).map_err(|e| HonestDiagnostic {
             upstream: "fink_ztf_cutouts".to_string(),
             http_status: Some(200),

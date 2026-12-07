@@ -69,6 +69,52 @@ pub fn parse_error() -> Value {
     })
 }
 
+struct ToolReply {
+    payload: Value,
+    inline_image_path: Option<String>,
+}
+
+impl ToolReply {
+    fn json(payload: Value) -> Self {
+        Self {
+            payload,
+            inline_image_path: None,
+        }
+    }
+
+    fn with_inline_image(payload: Value, path: Option<String>) -> Self {
+        Self {
+            payload,
+            inline_image_path: path,
+        }
+    }
+}
+
+/// Zero-dependency RFC 4648 base64 encoder for optional inline MCP image blocks.
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// Panic-isolated MCP tool dispatcher.
 pub async fn dispatch_tool(msg: Value, ctx: Arc<AstroMcpContext>) -> Value {
     let id = msg["id"].clone();
@@ -80,13 +126,37 @@ pub async fn dispatch_tool(msg: Value, ctx: Arc<AstroMcpContext>) -> Value {
     });
 
     match handle.await {
-        Ok(Ok(val)) => {
-            let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+        Ok(Ok(mut reply)) => {
+            let mut content = Vec::new();
+            let mut inline_b64: Option<String> = None;
+            if let Some(img_path) = reply.inline_image_path.take() {
+                if let Ok(bytes) = std::fs::read(&img_path) {
+                    inline_b64 = Some(encode_base64(&bytes));
+                    let aux_caption = serde_json::to_string_pretty(&reply.payload)
+                        .unwrap_or_else(|_| "{}".to_string());
+                    if let Some(obj) = reply.payload.as_object_mut() {
+                        // Also attach the vision path sentinel so hosts like ApexOS-RS
+                        // shim and forward the image + full AUX text natively.
+                        obj.insert("vision".to_string(), json!({ "path": img_path }));
+                        obj.insert("text".to_string(), Value::String(aux_caption));
+                    }
+                }
+            }
+            let text =
+                serde_json::to_string_pretty(&reply.payload).unwrap_or_else(|_| "{}".to_string());
+            content.push(json!({ "type": "text", "text": text }));
+            if let Some(b64) = inline_b64 {
+                content.push(json!({
+                    "type": "image",
+                    "data": b64,
+                    "mimeType": "image/png"
+                }));
+            }
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "content": [{ "type": "text", "text": text }]
+                    "content": content
                 }
             })
         }
@@ -110,18 +180,20 @@ async fn route(
     name: &str,
     args: &Value,
     ctx: Arc<AstroMcpContext>,
-) -> Result<Value, (i32, String)> {
+) -> Result<ToolReply, (i32, String)> {
     match name {
-        "astro_poll_candidates" => tool_poll_candidates(args, &ctx),
-        "astro_crossmatch_all" => tool_crossmatch_all(args, &ctx).await,
-        "astro_inspect_timeseries" => tool_inspect_timeseries(args, &ctx),
+        "astro_poll_candidates" => tool_poll_candidates(args, &ctx).map(ToolReply::json),
+        "astro_crossmatch_all" => tool_crossmatch_all(args, &ctx).await.map(ToolReply::json),
+        "astro_inspect_timeseries" => tool_inspect_timeseries(args, &ctx).map(ToolReply::json),
         "astro_render_triplet" => tool_render_triplet(args, &ctx),
-        "astro_run_sandbox_script" => tool_run_sandbox_script(args, &ctx).await,
-        "astro_register_detector" => tool_register_detector(args, &ctx),
+        "astro_run_sandbox_script" => tool_run_sandbox_script(args, &ctx)
+            .await
+            .map(ToolReply::json),
+        "astro_register_detector" => tool_register_detector(args, &ctx).map(ToolReply::json),
         "astro_inspect_fink_object" => tool_inspect_fink_object(args, &ctx).await,
-        "astro_scan_mpc_neocp" => tool_scan_mpc_neocp(args, &ctx).await,
-        "astro_mine_cutouts" => tool_mine_cutouts(args, &ctx).await,
-        "astro_morning_digest" => tool_morning_digest(args, &ctx),
+        "astro_scan_mpc_neocp" => tool_scan_mpc_neocp(args, &ctx).await.map(ToolReply::json),
+        "astro_mine_cutouts" => tool_mine_cutouts(args, &ctx).await.map(ToolReply::json),
+        "astro_morning_digest" => tool_morning_digest(args, &ctx).map(ToolReply::json),
         "astro_inspect_waterfall" => tool_inspect_waterfall(args, &ctx),
         other => Err((-32601, format!("unknown tool: {other}"))),
     }
@@ -178,7 +250,7 @@ async fn tool_crossmatch_all(args: &Value, ctx: &AstroMcpContext) -> Result<Valu
     let radius = args["radius_arcsec"].as_f64().unwrap_or(10.0);
     let coord = SkyCoord::new(ra, dec).map_err(|e| (-32602, e.to_string()))?;
 
-    let report = crossmatch_all(&ctx.http, coord, radius).await;
+    let mut report = crossmatch_all(&ctx.http, coord, radius).await;
     let mut next_actions = Vec::new();
     match report.verdict {
         NoveltyVerdict::UnmatchedHighNovelty => {
@@ -206,35 +278,59 @@ async fn tool_crossmatch_all(args: &Value, ctx: &AstroMcpContext) -> Result<Valu
     }
 
     let taurid = assess_taurid_swarm(coord, astro_core::Epoch::now());
-    let summary = format!(
-        "Crossmatch at {} (r={:.1}\"): {:?} ({} match(es) across {}/{} catalogs; {})",
-        coord.to_sexagesimal(),
-        report.radius_arcsec,
+    let include_taurid_in_summary = matches!(
         report.verdict,
-        report.matches.len(),
-        report.catalogs_succeeded.len(),
-        report.catalogs_queried.len(),
-        taurid.note
-    );
+        NoveltyVerdict::UnmatchedHighNovelty | NoveltyVerdict::InconclusiveUpstreamBlocked
+    ) || (taurid.in_season_window && taurid.near_taurid_radiant);
 
-    let env = if report.diagnostics.is_empty() {
-        AuxResponse::ok(summary, report, next_actions)
-    } else if !report.catalogs_succeeded.is_empty() {
-        let diags = report.diagnostics.clone();
-        AuxResponse::partial(summary, report, diags, next_actions)
+    let summary = if include_taurid_in_summary {
+        format!(
+            "Crossmatch at {} (r={:.1}\"): {:?} ({} match(es) across {}/{} catalogs; {})",
+            coord.to_sexagesimal(),
+            report.radius_arcsec,
+            report.verdict,
+            report.matches.len(),
+            report.catalogs_succeeded.len(),
+            report.catalogs_queried.len(),
+            taurid.note
+        )
     } else {
-        let first_diag = report
-            .diagnostics
-            .first()
-            .cloned()
-            .unwrap_or(HonestDiagnostic {
-                upstream: "crossmatch_all".into(),
-                http_status: None,
-                root_cause: "all upstream catalogs unreachable".into(),
-                retry_after_secs: Some(30),
-                fallback_hint: None,
-            });
-        AuxResponse::blocked(summary, report, first_diag, next_actions)
+        format!(
+            "Crossmatch at {} (r={:.1}\"): {:?} ({} match(es) across {}/{} catalogs)",
+            coord.to_sexagesimal(),
+            report.radius_arcsec,
+            report.verdict,
+            report.matches.len(),
+            report.catalogs_succeeded.len(),
+            report.catalogs_queried.len(),
+        )
+    };
+
+    // Lift diagnostics strictly to top-level AuxResponse.diagnostics (no duplication in data).
+    let diags = std::mem::take(&mut report.diagnostics);
+    let data = json!({
+        "query_coord": report.query_coord,
+        "radius_arcsec": report.radius_arcsec,
+        "catalogs_queried": report.catalogs_queried,
+        "catalogs_succeeded": report.catalogs_succeeded,
+        "verdict": report.verdict,
+        "matches": report.matches,
+        "taurid_assessment": taurid,
+    });
+
+    let env = if diags.is_empty() {
+        AuxResponse::ok(summary, data, next_actions)
+    } else if !report.catalogs_succeeded.is_empty() {
+        AuxResponse::partial(summary, data, diags, next_actions)
+    } else {
+        let first_diag = diags.into_iter().next().unwrap_or(HonestDiagnostic {
+            upstream: "crossmatch_all".into(),
+            http_status: None,
+            root_cause: "all upstream catalogs unreachable".into(),
+            retry_after_secs: Some(30),
+            fallback_hint: None,
+        });
+        AuxResponse::blocked(summary, data, first_diag, next_actions)
     };
     Ok(serde_json::to_value(env).unwrap_or_default())
 }
@@ -279,13 +375,14 @@ fn tool_inspect_timeseries(args: &Value, ctx: &AstroMcpContext) -> Result<Value,
     Ok(serde_json::to_value(env).unwrap_or_default())
 }
 
-fn tool_render_triplet(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
+fn tool_render_triplet(args: &Value, ctx: &AstroMcpContext) -> Result<ToolReply, (i32, String)> {
     let sci_path = args["science_fits"]
         .as_str()
         .ok_or_else(|| (-32602, "science_fits (path) is required".to_string()))?;
     let ref_path = args["reference_fits"]
         .as_str()
         .ok_or_else(|| (-32602, "reference_fits (path) is required".to_string()))?;
+    let inline_image = args["inline_image"].as_bool().unwrap_or(false);
 
     let sci = read_fits_2d(sci_path).map_err(|e| (-32602, e.to_string()))?;
     let reference = read_fits_2d(ref_path).map_err(|e| (-32602, e.to_string()))?;
@@ -332,6 +429,11 @@ fn tool_render_triplet(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i3
         ));
     }
 
+    let img_path = if inline_image {
+        Some(meta.path.clone())
+    } else {
+        None
+    };
     let summary = format!(
         "Rendered [Science | Reference | Difference] triplet to {} (peak SNR={:.2}, cosmic_ray={})",
         meta.path, triage.peak_snr, triage.likely_cosmic_ray
@@ -341,7 +443,10 @@ fn tool_render_triplet(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i3
         json!({ "triplet": meta, "triage": triage }),
         next_actions,
     );
-    Ok(serde_json::to_value(env).unwrap_or_default())
+    Ok(ToolReply::with_inline_image(
+        serde_json::to_value(env).unwrap_or_default(),
+        img_path,
+    ))
 }
 
 async fn tool_run_sandbox_script(
@@ -503,12 +608,14 @@ fn tool_register_detector(args: &Value, ctx: &AstroMcpContext) -> Result<Value, 
 async fn tool_inspect_fink_object(
     args: &Value,
     ctx: &AstroMcpContext,
-) -> Result<Value, (i32, String)> {
+) -> Result<ToolReply, (i32, String)> {
     let object_id = args["object_id"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| (-32602, "object_id (string) is required".to_string()))?;
+    let persist = args["persist"].as_bool().unwrap_or(true);
+    let inline_image = args["inline_image"].as_bool().unwrap_or(false);
 
     let safe_id: String = object_id
         .chars()
@@ -531,7 +638,9 @@ async fn tool_inspect_fink_object(
                 diag,
                 Vec::new(),
             );
-            return Ok(serde_json::to_value(env).unwrap_or_default());
+            return Ok(ToolReply::json(
+                serde_json::to_value(env).unwrap_or_default(),
+            ));
         }
     };
 
@@ -553,7 +662,7 @@ async fn tool_inspect_fink_object(
         .map_err(|e| (-32603, e.to_string()))?;
 
     let summary = format!(
-        "Fetched live Fink cutouts for {} ({}x{}), rendered triplet to {} (peak SNR={:.2}, cosmic_ray={})",
+        "Fetched live Fink cutouts for {} ({}x{}), rendered triplet to {} (triage SNR={:.2}, cosmic_ray={})",
         object_id,
         cutout.science.width,
         cutout.science.height,
@@ -561,16 +670,64 @@ async fn tool_inspect_fink_object(
         triage.peak_snr,
         triage.likely_cosmic_ray
     );
+
+    if persist {
+        let store = CandidateStore::open(ctx.db_path()).map_err(|e| (-32603, e.to_string()))?;
+        let mut pkt = CandidatePacket::new(
+            object_id.to_string(),
+            "rubin_fink",
+            DomainTag::OpticalTransient,
+            SignalModality::Image2d,
+            Epoch::now(),
+            triage.score.clone(),
+            format!(
+                "Fink live triplet {} (triage SNR={:.2}, sharpness={:.2}, cosmic_ray={})",
+                object_id, triage.peak_snr, triage.sharpness_ratio, triage.likely_cosmic_ray
+            ),
+        );
+        pkt.artifact_paths = vec![meta.path.clone()];
+        pkt.metrics = json!({
+            "triage_peak_snr": triage.peak_snr,
+            "difference_peak_snr": meta.difference_peak_snr,
+            "sharpness_ratio": triage.sharpness_ratio,
+            "likely_cosmic_ray": triage.likely_cosmic_ray,
+        });
+        store.upsert(&pkt).map_err(|e| (-32603, e.to_string()))?;
+    }
+
+    let img_path = if inline_image {
+        Some(meta.path.clone())
+    } else {
+        None
+    };
+    let mut next_actions = vec![NextAction::new(
+        "astro_poll_candidates",
+        json!({ "source": "rubin_fink", "limit": 5 }),
+        "Review persisted Fink transient candidates in the local triage queue.",
+    )];
+    if !inline_image {
+        next_actions.push(NextAction::new(
+            "astro_inspect_fink_object",
+            json!({ "object_id": object_id, "inline_image": true }),
+            "Re-fetch or inspect triplet with inline_image=true for direct visual VLM vetting.",
+        ));
+    }
+
     let env = AuxResponse::ok(
         summary,
-        json!({ "object_id": object_id, "triplet": meta, "triage": triage }),
-        vec![NextAction::new(
-            "astro_poll_candidates",
-            json!({ "source": "rubin_fink", "limit": 5 }),
-            "Inspect coordinates and catalog crossmatch for queued Fink alerts.",
-        )],
+        json!({
+            "object_id": object_id,
+            "persisted": persist,
+            "triplet": meta,
+            "triage": triage,
+            "snr_note": "triage.peak_snr computes Science-Reference residual SNR via robust MAD; triplet.difference_peak_snr measures the upstream Fink Difference stamp directly."
+        }),
+        next_actions,
     );
-    Ok(serde_json::to_value(env).unwrap_or_default())
+    Ok(ToolReply::with_inline_image(
+        serde_json::to_value(env).unwrap_or_default(),
+        img_path,
+    ))
 }
 
 async fn tool_scan_mpc_neocp(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
@@ -595,17 +752,22 @@ async fn tool_scan_mpc_neocp(args: &Value, ctx: &AstroMcpContext) -> Result<Valu
         .iter()
         .filter(|e| e.taurid_assessment.in_season_window && e.taurid_assessment.near_taurid_radiant)
         .count();
-    let candidates = MpcNeocpConnector::entries_to_candidates(entries, limit);
 
-    if persist {
+    // Score and rank ALL live entries by surprise DESC BEFORE persisting & slicing.
+    let all_ranked = MpcNeocpConnector::entries_to_candidates(entries, usize::MAX);
+    let persisted_count = if persist {
         let store = CandidateStore::open(ctx.db_path()).map_err(|e| (-32603, e.to_string()))?;
-        for c in &candidates {
+        for c in &all_ranked {
             store.upsert(c).map_err(|e| (-32603, e.to_string()))?;
         }
-    }
+        all_ranked.len()
+    } else {
+        0
+    };
+    let candidates: Vec<CandidatePacket> = all_ranked.into_iter().take(limit).collect();
 
     let summary = format!(
-        "Scanned live MPC NEOCP ({total_live} active unconfirmed NEOs, {taurid_hits} Taurid-corridor aligned); returned top {}",
+        "Scanned live MPC NEOCP ({total_live} active unconfirmed NEOs, {taurid_hits} Taurid-corridor aligned); persisted {persisted_count}, returned top {} by surprise",
         candidates.len()
     );
     let env = AuxResponse::ok(
@@ -614,11 +776,12 @@ async fn tool_scan_mpc_neocp(args: &Value, ctx: &AstroMcpContext) -> Result<Valu
             "total_live_neocp": total_live,
             "taurid_aligned_count": taurid_hits,
             "persisted": persist,
+            "persisted_count": persisted_count,
             "candidates": candidates,
         }),
         vec![NextAction::new(
             "astro_poll_candidates",
-            json!({ "domain": "taurid_swarm", "limit": 5 }),
+            json!({ "domain": "taurid_swarm", "limit": 10 }),
             "Inspect Taurid-stream aligned NEO candidates.",
         )],
     );
@@ -781,6 +944,7 @@ fn tool_morning_digest(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i3
     let min_surprise = args["min_surprise"].as_f64().unwrap_or(0.45);
     let per_domain_limit = args["per_domain_limit"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
     let save = args["save"].as_bool().unwrap_or(true);
+    let include_raw = args["include_raw"].as_bool().unwrap_or(false);
 
     let store = CandidateStore::open(ctx.db_path()).map_err(|e| (-32603, e.to_string()))?;
     let cands = store
@@ -816,21 +980,56 @@ fn tool_morning_digest(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i3
         report.total_candidates,
         report.sections.len()
     );
-    let env = AuxResponse::ok(
-        summary,
-        json!({ "digest": report, "jsonl_export": jsonl_path }),
-        Vec::new(),
-    );
+    let data = if include_raw {
+        json!({ "digest": report, "jsonl_export": jsonl_path })
+    } else {
+        let compact_sections: Vec<Value> = report
+            .sections
+            .iter()
+            .map(|sec| {
+                let top: Vec<Value> = sec
+                    .top_candidates
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "source_id": c.source_id,
+                            "surprise": c.score.surprise,
+                            "snr": c.score.snr,
+                            "coord": c.coord,
+                            "artifact": c.artifact_paths.first(),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "domain": sec.domain,
+                    "label": sec.label,
+                    "count": sec.count,
+                    "top": top,
+                })
+            })
+            .collect();
+        json!({
+            "generated_at": report.generated_at,
+            "total_candidates": report.total_candidates,
+            "min_surprise": report.min_surprise,
+            "saved_path": report.saved_path,
+            "jsonl_export": jsonl_path,
+            "sections": compact_sections,
+            "markdown": report.markdown,
+        })
+    };
+    let env = AuxResponse::ok(summary, data, Vec::new());
     Ok(serde_json::to_value(env).unwrap_or_default())
 }
 
-fn tool_inspect_waterfall(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
+fn tool_inspect_waterfall(args: &Value, ctx: &AstroMcpContext) -> Result<ToolReply, (i32, String)> {
     let rows = args["power_db"].as_array().ok_or_else(|| {
         (
             -32602,
             "power_db (2D number array [n_time][n_freq]) is required".into(),
         )
     })?;
+    let inline_image = args["inline_image"].as_bool().unwrap_or(false);
     let n_time = rows.len();
     if n_time < 4 {
         return Err((-32602, "power_db must have at least 4 time rows".into()));
@@ -878,6 +1077,29 @@ fn tool_inspect_waterfall(args: &Value, ctx: &AstroMcpContext) -> Result<Value, 
     let png =
         render_waterfall_png(&spec, &out_path, 512, 320).map_err(|e| (-32603, e.to_string()))?;
 
+    let mut next_actions = Vec::new();
+    if triage.peak_snr >= 5.0 {
+        if (142.5..=144.0).contains(&triage.peak_freq_mhz) {
+            next_actions.push(NextAction::new(
+                "astro_scan_mpc_neocp",
+                json!({ "limit": 10 }),
+                "Strong 143 MHz GRAVES-band meteor-scatter ping — check active Taurid/NEO swarm activity.",
+            ));
+        }
+        if !inline_image {
+            next_actions.push(NextAction::new(
+                "astro_inspect_waterfall",
+                json!({ "inline_image": true }),
+                "Re-run with inline_image=true to visually inspect the rendered spectrogram PNG.",
+            ));
+        }
+    }
+
+    let img_path = if inline_image {
+        Some(png.path.clone())
+    } else {
+        None
+    };
     let summary = format!(
         "Inspected {}x{} waterfall: peak {:.2}σ at {:.4} MHz (t={:.2}s), {} RFI ch suppressed, surprise={:.3}",
         n_time,
@@ -891,9 +1113,12 @@ fn tool_inspect_waterfall(args: &Value, ctx: &AstroMcpContext) -> Result<Value, 
     let env = AuxResponse::ok(
         summary,
         json!({ "waterfall": png, "triage": triage }),
-        Vec::new(),
+        next_actions,
     );
-    Ok(serde_json::to_value(env).unwrap_or_default())
+    Ok(ToolReply::with_inline_image(
+        serde_json::to_value(env).unwrap_or_default(),
+        img_path,
+    ))
 }
 
 #[cfg(test)]
@@ -929,5 +1154,53 @@ mod tests {
         assert!(resp["error"].is_null());
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("tess_single_v1"));
+    }
+
+    #[test]
+    fn base64_encoder_matches_rfc4648() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[tokio::test]
+    async fn waterfall_inline_image_emits_mcp_image_and_vision_sentinel() {
+        let dir = tempdir().unwrap();
+        let ctx = Arc::new(AstroMcpContext::with_data_dir(dir.path().to_path_buf()).unwrap());
+        let mut grid = vec![vec![-100.0_f64; 16]; 16];
+        // Persistent RFI carrier + strong meteor ping at 143.05 MHz
+        for row in &mut grid {
+            row[2] = -70.0;
+        }
+        grid[8][10] = -40.0;
+
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "astro_inspect_waterfall",
+                "arguments": {
+                    "power_db": grid,
+                    "freq_start_mhz": 143.0,
+                    "freq_step_mhz": 0.005,
+                    "inline_image": true
+                }
+            }
+        });
+        let resp = dispatch_tool(call, ctx).await;
+        assert!(resp["error"].is_null());
+        let content = resp["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        assert!(!content[1]["data"].as_str().unwrap().is_empty());
+
+        let parsed: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert!(parsed["vision"]["path"].as_str().unwrap().ends_with(".png"));
+        assert!(!parsed["next_actions"].as_array().unwrap().is_empty());
     }
 }

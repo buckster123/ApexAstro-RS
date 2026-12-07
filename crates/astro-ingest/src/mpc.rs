@@ -188,10 +188,11 @@ impl MpcNeocpConnector {
         out
     }
 
-    /// Convert parsed NEOCP entries into ranked `CandidatePacket`s for the local SQLite triage queue.
+    /// Convert ALL parsed NEOCP entries into `CandidatePacket`s, sorted by
+    /// `surprise DESC` (tie-breaking on `neo_score DESC`) BEFORE applying `limit`.
     pub fn entries_to_candidates(entries: Vec<MpcNeoEntry>, limit: usize) -> Vec<CandidatePacket> {
-        let mut out = Vec::new();
-        for e in entries.into_iter().take(limit) {
+        let mut out: Vec<(u32, CandidatePacket)> = Vec::with_capacity(entries.len());
+        for e in entries {
             let is_taurid =
                 e.taurid_assessment.in_season_window && e.taurid_assessment.near_taurid_radiant;
             let domain = if is_taurid {
@@ -242,9 +243,15 @@ impl MpcNeocpConnector {
                 "not_seen_days": e.not_seen_days,
                 "taurid": e.taurid_assessment,
             });
-            out.push(pkt);
+            out.push((e.neo_score, pkt));
         }
-        out
+        out.sort_by(|a, b| {
+            b.1.score
+                .surprise
+                .total_cmp(&a.1.score.surprise)
+                .then_with(|| b.0.cmp(&a.0))
+        });
+        out.into_iter().take(limit).map(|(_, pkt)| pkt).collect()
     }
 }
 
@@ -294,7 +301,14 @@ Sar3033  98 2026 12 06.8   3.3062 +25.2117 19.1 Updated Dec. 7.01 UT            
         assert!(entries[1].taurid_assessment.in_season_window);
         assert!(entries[1].taurid_assessment.near_taurid_radiant);
 
-        let cands = MpcNeocpConnector::entries_to_candidates(entries, 10);
-        assert_eq!(cands[1].domain, DomainTag::TauridSwarm);
+        // Must sort by surprise DESC BEFORE applying limit (Sar3033 beats A11KCQj).
+        let top1 = MpcNeocpConnector::entries_to_candidates(entries.clone(), 1);
+        assert_eq!(top1.len(), 1);
+        assert_eq!(top1[0].source_id, "Sar3033");
+        assert_eq!(top1[0].domain, DomainTag::TauridSwarm);
+
+        let all = MpcNeocpConnector::entries_to_candidates(entries, 10);
+        assert_eq!(all.len(), 2);
+        assert!(all[0].score.surprise >= all[1].score.surprise);
     }
 }

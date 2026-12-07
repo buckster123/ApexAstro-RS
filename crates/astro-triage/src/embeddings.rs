@@ -380,18 +380,26 @@ impl<'a> CutoutAnomalyMiner<'a> {
             let m = &morphs[i];
             let z = ((combined[i] - med_d) / mad_d).max(0.0);
 
-            // Intrinsic morphological anomaly prior so even small batches (n < 5) flag mergers/arcs
+            // Intrinsic morphological anomaly prior so small targeted batches (N < 10)
+            // do not compress obvious mergers/arcs below the digest cutoff.
             let morph_prior = (0.45 * m.asymmetry.min(1.0)
                 + 0.25 * m.fourier_m1
                 + 0.20 * m.ellipticity
                 + 0.10 * m.m20_proxy)
                 .clamp(0.0, 1.0);
             let dist_score = (z / 3.5).tanh();
-            let surprise = if samples.len() >= 3 {
-                (0.65 * dist_score + 0.35 * morph_prior).clamp(0.0, 1.0)
+            let batch_weight = if samples.len() < 3 {
+                0.0
+            } else if samples.len() < 10 {
+                // Smoothly ramp batch distance weight from 0.25 (N=3) to 0.65 (N=10).
+                0.25 + 0.40 * ((samples.len() - 3) as f64 / 7.0)
             } else {
-                morph_prior
+                0.65
             };
+            let blended = batch_weight * dist_score + (1.0 - batch_weight) * morph_prior;
+            // Ensure an unmistakable intrinsic merger/lopsided morphology isn't
+            // dragged down by small-N centroid collapse.
+            let surprise = blended.max(0.90 * morph_prior).clamp(0.0, 1.0);
 
             let mut flags = Vec::new();
             if z >= 2.0 {
