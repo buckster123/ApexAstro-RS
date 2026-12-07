@@ -1,12 +1,24 @@
 //! Rubin/ZTF Fink community broker transient connector.
 
 use anyhow::Result;
-use astro_core::{AnomalyScore, CandidatePacket, DomainTag, Epoch, SignalModality, SkyCoord};
+use astro_core::{
+    AnomalyScore, CandidatePacket, DomainTag, Epoch, HonestDiagnostic, Image2D, SignalModality,
+    SkyCoord,
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::client::AstroHttpClient;
 use crate::IngestSource;
+
+/// Live Science / Template (Reference) / Difference 2D cutouts fetched from Fink `/api/v1/cutouts`.
+#[derive(Debug, Clone)]
+pub struct FinkTripletCutout {
+    pub object_id: String,
+    pub science: Image2D,
+    pub reference: Image2D,
+    pub difference: Image2D,
+}
 
 /// Connector for the public Fink broker REST API (`https://api.fink-portal.org/api/v1/latests`).
 #[derive(Debug, Clone)]
@@ -139,6 +151,95 @@ impl IngestSource for FinkTransientConnector {
     }
 }
 
+impl FinkTransientConnector {
+    /// Parse a single Fink `/api/v1/cutouts` (`output-format: "array"`) JSON payload into `Image2D`.
+    pub fn parse_cutout_array(raw_json: &str, expected_key: &str) -> Result<Image2D> {
+        let val: Value = serde_json::from_str(raw_json)?;
+        let rows = val
+            .get(expected_key)
+            .and_then(Value::as_array)
+            .or_else(|| {
+                val.as_object()
+                    .and_then(|m| m.values().next())
+                    .and_then(Value::as_array)
+            })
+            .ok_or_else(|| anyhow::anyhow!("Fink cutout JSON missing 2D array '{expected_key}'"))?;
+
+        let height = rows.len();
+        anyhow::ensure!(height > 0, "Fink cutout array is empty");
+        let width = rows[0]
+            .as_array()
+            .map(Vec::len)
+            .ok_or_else(|| anyhow::anyhow!("Fink cutout row 0 is not an array"))?;
+        anyhow::ensure!(width > 0, "Fink cutout width is zero");
+
+        let mut pixels = Vec::with_capacity(width * height);
+        for row in rows {
+            let cols = row
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("malformed row in Fink cutout"))?;
+            anyhow::ensure!(
+                cols.len() == width,
+                "inconsistent row width in Fink cutout ({} vs {width})",
+                cols.len()
+            );
+            for cell in cols {
+                pixels.push(cell.as_f64().unwrap_or(f64::NAN));
+            }
+        }
+        Image2D::new(width, height, pixels)
+    }
+
+    async fn fetch_single_stamp(
+        &self,
+        object_id: &str,
+        kind: &str,
+        key: &str,
+    ) -> Result<Image2D, HonestDiagnostic> {
+        let body = json!({
+            "objectId": object_id,
+            "kind": kind,
+            "output-format": "array",
+        });
+        let text = self
+            .client
+            .post_json_text(
+                "fink_ztf_cutouts",
+                "https://api.ztf.fink-portal.org/api/v1/cutouts",
+                &body,
+                "Verify the ZTF objectId exists in Fink or retry in 30s.",
+            )
+            .await?;
+        Self::parse_cutout_array(&text, key).map_err(|e| HonestDiagnostic {
+            upstream: "fink_ztf_cutouts".to_string(),
+            http_status: Some(200),
+            root_cause: format!("failed parsing Fink {kind} cutout for '{object_id}': {e}"),
+            retry_after_secs: None,
+            fallback_hint: Some(
+                "Check that objectId is a valid ZTF alert ID (e.g. ZTF26acibmps).".into(),
+            ),
+        })
+    }
+
+    /// Fetch live Science, Template (Reference), and Difference 2D cutouts in parallel for a ZTF objectId.
+    pub async fn fetch_triplet_cutout(
+        &self,
+        object_id: &str,
+    ) -> Result<FinkTripletCutout, HonestDiagnostic> {
+        let (sci, tpl, diff) = tokio::join!(
+            self.fetch_single_stamp(object_id, "Science", "b:cutoutScience_stampData"),
+            self.fetch_single_stamp(object_id, "Template", "b:cutoutTemplate_stampData"),
+            self.fetch_single_stamp(object_id, "Difference", "b:cutoutDifference_stampData"),
+        );
+        Ok(FinkTripletCutout {
+            object_id: object_id.to_string(),
+            science: sci?,
+            reference: tpl?,
+            difference: diff?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +263,15 @@ mod tests {
         assert_eq!(cands[0].source_id, "ZTF26aaatest1");
         assert!(cands[0].score.surprise > 0.8);
         assert!(cands[0].coord.is_some());
+    }
+
+    #[test]
+    fn parses_fink_cutout_array_fixture() {
+        let fixture = r#"{"b:cutoutScience_stampData":[[1.0,2.0],[3.0,4.0]]}"#;
+        let img = FinkTransientConnector::parse_cutout_array(fixture, "b:cutoutScience_stampData")
+            .unwrap();
+        assert_eq!(img.width, 2);
+        assert_eq!(img.height, 2);
+        assert_eq!(img.get(1, 1), Some(4.0));
     }
 }

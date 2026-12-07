@@ -58,6 +58,8 @@ All tool responses serialize as a deterministic JSON envelope (`astro_core::AuxR
 | `astro_render_triplet` | `science_fits`, `reference_fits` | `difference_fits`, `output_name`, `panel_size` (64–512) | Render VLM-ready `[Science \| Reference \| Difference]` PNG with arcsinh stretch, reticles, N/E compass, and cosmic-ray triage metrics. |
 | `astro_run_sandbox_script` | `script` | `timeout_secs` (1–120, default `30`) | Execute an ephemeral Python (`astropy`/`lightkurve`/`astroquery`) analysis script inside `astro-sandbox`. |
 | `astro_register_detector` | `name` | `version`, `min_cutout_snr`, `max_cosmic_ray_sharpness`, `min_transit_dip_sigma`, `min_transit_points`, `min_surprise_emit`, `enable_local_onnx` | Validate and persist a declarative TOML Layer 1 triage policy under `<data_dir>/policies/`. |
+| `astro_inspect_fink_object` | `object_id` | `panel_size` (64–512, default `192`) | Fetch live `Science`/`Template`/`Difference` stamps from Fink for a ZTF `objectId`, run Layer 1 PSF-vs-cosmic-ray triage, and render a real VLM triplet PNG. |
+| `astro_scan_mpc_neocp` | *(none)* | `limit` (1–50, default `10`), `persist` (bool, default `true`) | Poll the live Minor Planet Center NEO Confirmation Page (`neocp.txt`), score unconfirmed NEOs, and flag Taurid-stream aligned candidates. |
 
 ---
 

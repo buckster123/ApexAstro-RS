@@ -23,8 +23,10 @@ pub const DEFAULT_ALLOWED_HOSTS: &[&str] = &[
     "www.legacysurvey.org",
     "legacysurvey.org",
     "minorplanetcenter.net",
+    "www.minorplanetcenter.net",
     "data.minorplanetcenter.net",
     "cgi.minorplanetcenter.net",
+    "ssd-api.jpl.nasa.gov",
     "ned.ipac.caltech.edu",
 ];
 

@@ -9,7 +9,10 @@ use astro_core::{
     render_triplet_png, AuxResponse, CandidateFilter, CandidatePacket, CandidateStore, DomainTag,
     Epoch, HardwareTier, Image2D, NextAction, SignalModality, SkyCoord, TimeSeries, TripletOptions,
 };
-use astro_ingest::{crossmatch_all, AstroHttpClient, FinkTransientConnector, IngestSource};
+use astro_ingest::{
+    assess_taurid_swarm, crossmatch_all, parse_lightcurve_csv, AstroHttpClient,
+    FinkTransientConnector, IngestSource, MastTessConnector, MpcNeocpConnector,
+};
 use astro_mcp::{serve_stdio, AstroMcpContext};
 use astro_sandbox::{probe_sandbox, SandboxConfig};
 use astro_triage::{score_cutout_pair, score_timeseries, TriagePolicy};
@@ -69,13 +72,41 @@ enum Commands {
         #[arg(long, default_value_t = 10.0)]
         radius_arcsec: f64,
     },
-    /// Ingest live public candidates from Fink broker into the local SQLite queue
+    /// Ingest live public candidates from Fink broker or MPC NEOCP into the local SQLite queue
     Scan {
-        /// Alert class for Fink broker (e.g. "Anomaly", "Unknown", "Early SN Ia candidate")
-        #[arg(long, default_value = "Anomaly")]
+        /// Source connector: `fink` (ZTF/Rubin transients) or `mpc` (Minor Planet Center NEOCP + Taurid sentinel)
+        #[arg(long, default_value = "fink")]
+        source: String,
+        /// Alert class for Fink broker (e.g. "Early SN Ia candidate", "Anomaly", "Unknown")
+        #[arg(long, default_value = "Early SN Ia candidate")]
         fink_class: String,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+    },
+    /// Fetch live Science/Template/Difference cutouts for a Fink ZTF objectId, run Layer 1 triage, and render a real VLM triplet PNG
+    InspectFink {
+        /// ZTF objectId (e.g. ZTF26acibmps)
+        #[arg(long)]
+        object: String,
+        /// Optional output directory for the rendered PNG triplet
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Cone-search the NASA MAST TESS Input Catalog (TIC) around RA/Dec
+    Tic {
+        #[arg(long)]
+        ra: f64,
+        #[arg(long)]
+        dec: f64,
+        #[arg(long, default_value_t = 30.0)]
+        radius_arcsec: f64,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+    },
+    /// Run Layer 1 single-transit & Haar-wavelet triage on a local CSV light curve (time,flux[,flux_err])
+    InspectLc {
+        #[arg(long)]
+        csv: PathBuf,
     },
 }
 
@@ -108,9 +139,21 @@ async fn main() -> Result<()> {
             dec,
             radius_arcsec,
         } => cmd_crossmatch(ra, dec, radius_arcsec, cli.json).await,
-        Commands::Scan { fink_class, limit } => {
-            cmd_scan_fink(&data_dir, &fink_class, limit, cli.json).await
+        Commands::Scan {
+            source,
+            fink_class,
+            limit,
+        } => cmd_scan(&data_dir, &source, &fink_class, limit, cli.json).await,
+        Commands::InspectFink { object, out_dir } => {
+            cmd_inspect_fink(&data_dir, &object, out_dir, cli.json).await
         }
+        Commands::Tic {
+            ra,
+            dec,
+            radius_arcsec,
+            limit,
+        } => cmd_tic(ra, dec, radius_arcsec, limit, cli.json).await,
+        Commands::InspectLc { csv } => cmd_inspect_lc(&csv, cli.json),
     }
 }
 
@@ -373,12 +416,14 @@ async fn cmd_crossmatch(ra: f64, dec: f64, radius_arcsec: f64, as_json: bool) ->
         );
         println!("{}", serde_json::to_string_pretty(&env)?);
     } else {
+        let taurid = assess_taurid_swarm(coord, Epoch::now());
         println!(
             "Crossmatch {} (r={:.1}\"): {:?}",
             coord.to_sexagesimal(),
             report.radius_arcsec,
             report.verdict
         );
+        println!("  [taurid] {}", taurid.note);
         for m in &report.matches {
             println!(
                 "  [{:>14}] {:24} ({:<14}) sep={:.2}\"",
@@ -392,15 +437,28 @@ async fn cmd_crossmatch(ra: f64, dec: f64, radius_arcsec: f64, as_json: bool) ->
     Ok(())
 }
 
-async fn cmd_scan_fink(
+async fn cmd_scan(
     data_dir: &Path,
+    source: &str,
     fink_class: &str,
     limit: usize,
     as_json: bool,
 ) -> Result<()> {
     let client = AstroHttpClient::new(25)?;
-    let connector = FinkTransientConnector::new(client, fink_class);
-    let cands = connector.fetch_candidates(limit).await?;
+    let (label, source_key, cands) = match source.to_ascii_lowercase().as_str() {
+        "fink" | "rubin" | "ztf" => {
+            let connector = FinkTransientConnector::new(client, fink_class);
+            let cands = connector.fetch_candidates(limit).await?;
+            (format!("Fink '{fink_class}'"), "rubin_fink", cands)
+        }
+        "mpc" | "neocp" | "neo" | "taurid" => {
+            let connector = MpcNeocpConnector::new(client);
+            let cands = connector.fetch_candidates(limit).await?;
+            ("MPC NEOCP".to_string(), "mpc_neocp", cands)
+        }
+        other => anyhow::bail!("unknown scan source '{other}' (expected 'fink' or 'mpc')"),
+    };
+
     let store = CandidateStore::open(data_dir.join("candidates.db"))?;
     for c in &cands {
         store.upsert(c)?;
@@ -408,25 +466,191 @@ async fn cmd_scan_fink(
     if as_json {
         let env = AuxResponse::ok(
             format!(
-                "Ingested {} Fink '{}' alert(s) into local triage queue",
+                "Ingested {} {} alert(s) into local triage queue",
                 cands.len(),
-                fink_class
+                label
             ),
-            json!({ "count": cands.len(), "candidates": cands }),
+            json!({ "source": source_key, "count": cands.len(), "candidates": cands }),
             vec![NextAction::new(
                 "astro_poll_candidates",
-                json!({ "limit": limit, "source": "rubin_fink" }),
-                "Review newly ingested Fink transient candidates.",
+                json!({ "limit": limit, "source": source_key }),
+                "Review newly ingested candidates in the local triage queue.",
             )],
         );
         println!("{}", serde_json::to_string_pretty(&env)?);
     } else {
         println!(
-            "Ingested {} Fink '{}' alert(s) into {}",
+            "Ingested {} {} candidate(s) into {}",
             cands.len(),
-            fink_class,
+            label,
             data_dir.join("candidates.db").display()
         );
+        for c in &cands {
+            println!(
+                "  [surprise={:.3}] {} ({}) — {}",
+                c.score.surprise,
+                c.source_id,
+                c.domain.as_str(),
+                c.summary
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_inspect_fink(
+    data_dir: &Path,
+    object_id: &str,
+    out_dir: Option<PathBuf>,
+    as_json: bool,
+) -> Result<()> {
+    let client = AstroHttpClient::new(25)?;
+    let connector = FinkTransientConnector::new(client, "Early SN Ia candidate");
+    let cutout = connector
+        .fetch_triplet_cutout(object_id)
+        .await
+        .map_err(|d| {
+            anyhow::anyhow!(
+                "{} (http={:?}): {}",
+                d.upstream,
+                d.http_status,
+                d.root_cause
+            )
+        })?;
+
+    let artifacts = out_dir.unwrap_or_else(|| data_dir.join("artifacts"));
+    std::fs::create_dir_all(&artifacts)?;
+    let safe_id: String = object_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let out_path = artifacts.join(format!("{safe_id}_triplet.png"));
+
+    let meta = render_triplet_png(
+        &cutout.science,
+        &cutout.reference,
+        Some(&cutout.difference),
+        &out_path,
+        &TripletOptions::default(),
+    )?;
+    let triage = score_cutout_pair(&cutout.science, &cutout.reference, &TriagePolicy::default())?;
+
+    if as_json {
+        let env = AuxResponse::ok(
+            format!(
+                "Rendered live Fink triplet for {object_id} ({}x{}, peak SNR={:.2}, cosmic_ray={})",
+                cutout.science.width,
+                cutout.science.height,
+                triage.peak_snr,
+                triage.likely_cosmic_ray
+            ),
+            json!({ "object_id": object_id, "triplet": meta, "triage": triage }),
+            Vec::new(),
+        );
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!(
+            "Live Fink triplet rendered for {object_id} ({}x{}):",
+            cutout.science.width, cutout.science.height
+        );
+        println!("  Triplet PNG : {}", meta.path);
+        println!(
+            "  Triage      : peak_snr={:.2}, surprise={:.3}, sharpness={:.2}, cosmic_ray={}",
+            triage.peak_snr,
+            triage.score.surprise,
+            triage.sharpness_ratio,
+            triage.likely_cosmic_ray
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_tic(ra: f64, dec: f64, radius_arcsec: f64, limit: usize, as_json: bool) -> Result<()> {
+    let coord = SkyCoord::new(ra, dec)?;
+    let client = AstroHttpClient::new(20)?;
+    let mast = MastTessConnector::new(client);
+    let hits = mast
+        .cone_search_tic(coord, radius_arcsec, limit)
+        .await
+        .map_err(|d| {
+            anyhow::anyhow!(
+                "{} (http={:?}): {}",
+                d.upstream,
+                d.http_status,
+                d.root_cause
+            )
+        })?;
+
+    if as_json {
+        let env = AuxResponse::ok(
+            format!(
+                "Found {} TIC target(s) within {:.1}\"",
+                hits.len(),
+                radius_arcsec
+            ),
+            json!({ "query": coord, "targets": hits }),
+            Vec::new(),
+        );
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!(
+            "MAST TESS Input Catalog around {} (r={:.1}\"): {} target(s)",
+            coord.to_sexagesimal(),
+            radius_arcsec,
+            hits.len()
+        );
+        for t in hits {
+            println!(
+                "  {:16} ({:<6}) Tmag={} sep={:.2}\"",
+                t.tic_id,
+                t.obj_type,
+                t.t_mag
+                    .map(|m| format!("{m:.2}"))
+                    .unwrap_or_else(|| "?".into()),
+                t.separation_arcsec
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_inspect_lc(csv_path: &Path, as_json: bool) -> Result<()> {
+    let raw = std::fs::read_to_string(csv_path)?;
+    let series = parse_lightcurve_csv(&raw)?;
+    let triage = score_timeseries(&series, &TriagePolicy::default());
+    if as_json {
+        let env = AuxResponse::ok(
+            format!(
+                "Inspected {} cadences from {}: {} single-transit dip(s), surprise={:.3}",
+                triage.n_points,
+                csv_path.display(),
+                triage.single_transit_dips.len(),
+                triage.score.surprise
+            ),
+            triage,
+            Vec::new(),
+        );
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!(
+            "Light curve {} ({} points): dips={}, surprise={:.3}, snr={:.2}",
+            csv_path.display(),
+            triage.n_points,
+            triage.single_transit_dips.len(),
+            triage.score.surprise,
+            triage.score.snr
+        );
+        for d in &triage.single_transit_dips {
+            println!(
+                "  dip: t=[{:.4}..{:.4}] dur={:.4}d depth={:.2}% peak={:.1}σ ({} pts)",
+                d.start_time,
+                d.end_time,
+                d.duration_days,
+                d.depth_fraction * 100.0,
+                d.peak_sigma,
+                d.num_points
+            );
+        }
     }
     Ok(())
 }

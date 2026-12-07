@@ -7,7 +7,9 @@ use astro_core::{
     render_triplet_png, AuxResponse, CandidateFilter, CandidateStore, HonestDiagnostic, NextAction,
     SkyCoord, TimeSeries, TripletOptions,
 };
-use astro_ingest::{crossmatch_all, NoveltyVerdict};
+use astro_ingest::{
+    assess_taurid_swarm, crossmatch_all, FinkTransientConnector, MpcNeocpConnector, NoveltyVerdict,
+};
 use astro_sandbox::{run_python_script, SandboxConfig};
 use astro_triage::{score_cutout_pair, score_timeseries, PolicyStore, TriagePolicy};
 use serde_json::{json, Value};
@@ -110,6 +112,8 @@ async fn route(
         "astro_render_triplet" => tool_render_triplet(args, &ctx),
         "astro_run_sandbox_script" => tool_run_sandbox_script(args, &ctx).await,
         "astro_register_detector" => tool_register_detector(args, &ctx),
+        "astro_inspect_fink_object" => tool_inspect_fink_object(args, &ctx).await,
+        "astro_scan_mpc_neocp" => tool_scan_mpc_neocp(args, &ctx).await,
         other => Err((-32601, format!("unknown tool: {other}"))),
     }
 }
@@ -170,9 +174,16 @@ async fn tool_crossmatch_all(args: &Value, ctx: &AstroMcpContext) -> Result<Valu
     match report.verdict {
         NoveltyVerdict::UnmatchedHighNovelty => {
             next_actions.push(NextAction::new(
-                "astro_run_sandbox_script",
-                json!({ "script": format!("# Query MPC/TESS around RA={ra:.5}, Dec={dec:.5}") }),
-                "Unmatched in SIMBAD/Gaia DR3 — check Minor Planet Center ephemeris or pull deeper archival exposures.",
+                "astro_scan_mpc_neocp",
+                json!({ "limit": 10 }),
+                "Unmatched in SIMBAD/Gaia DR3 — check MPC NEOCP for moving solar system objects.",
+            ));
+        }
+        NoveltyVerdict::HostGalaxyCandidate => {
+            next_actions.push(NextAction::new(
+                "astro_poll_candidates",
+                json!({ "limit": 5, "domain": "optical_transient" }),
+                "Candidate sits near a cataloged host galaxy (strong extragalactic transient / supernova signature) — inspect its VLM triplet.",
             ));
         }
         NoveltyVerdict::PossibleHostOrBlend | NoveltyVerdict::KnownCatalogObject => {
@@ -185,14 +196,16 @@ async fn tool_crossmatch_all(args: &Value, ctx: &AstroMcpContext) -> Result<Valu
         NoveltyVerdict::InconclusiveUpstreamBlocked => {}
     }
 
+    let taurid = assess_taurid_swarm(coord, astro_core::Epoch::now());
     let summary = format!(
-        "Crossmatch at {} (r={:.1}\"): {:?} ({} match(es) across {}/{} catalogs)",
+        "Crossmatch at {} (r={:.1}\"): {:?} ({} match(es) across {}/{} catalogs; {})",
         coord.to_sexagesimal(),
         report.radius_arcsec,
         report.verdict,
         report.matches.len(),
         report.catalogs_succeeded.len(),
-        report.catalogs_queried.len()
+        report.catalogs_queried.len(),
+        taurid.note
     );
 
     let env = if report.diagnostics.is_empty() {
@@ -418,6 +431,131 @@ fn tool_register_detector(args: &Value, ctx: &AstroMcpContext) -> Result<Value, 
     Ok(serde_json::to_value(env).unwrap_or_default())
 }
 
+async fn tool_inspect_fink_object(
+    args: &Value,
+    ctx: &AstroMcpContext,
+) -> Result<Value, (i32, String)> {
+    let object_id = args["object_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (-32602, "object_id (string) is required".to_string()))?;
+
+    let safe_id: String = object_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if safe_id.is_empty() {
+        return Err((-32602, "invalid object_id".to_string()));
+    }
+
+    let connector = FinkTransientConnector::new(ctx.http.clone(), "Anomaly");
+    let cutout = match connector.fetch_triplet_cutout(object_id).await {
+        Ok(c) => c,
+        Err(diag) => {
+            let env = AuxResponse::blocked(
+                format!(
+                    "Failed fetching Fink cutouts for {object_id}: {}",
+                    diag.root_cause
+                ),
+                json!({ "object_id": object_id }),
+                diag,
+                Vec::new(),
+            );
+            return Ok(serde_json::to_value(env).unwrap_or_default());
+        }
+    };
+
+    let mut opts = TripletOptions::default();
+    if let Some(sz) = args["panel_size"].as_u64() {
+        opts.panel_size = (sz as u32).clamp(64, 512);
+    }
+    let out_path = ctx.artifacts_dir().join(format!("{safe_id}_triplet.png"));
+    let meta = render_triplet_png(
+        &cutout.science,
+        &cutout.reference,
+        Some(&cutout.difference),
+        &out_path,
+        &opts,
+    )
+    .map_err(|e| (-32603, e.to_string()))?;
+
+    let triage = score_cutout_pair(&cutout.science, &cutout.reference, &TriagePolicy::default())
+        .map_err(|e| (-32603, e.to_string()))?;
+
+    let summary = format!(
+        "Fetched live Fink cutouts for {} ({}x{}), rendered triplet to {} (peak SNR={:.2}, cosmic_ray={})",
+        object_id,
+        cutout.science.width,
+        cutout.science.height,
+        meta.path,
+        triage.peak_snr,
+        triage.likely_cosmic_ray
+    );
+    let env = AuxResponse::ok(
+        summary,
+        json!({ "object_id": object_id, "triplet": meta, "triage": triage }),
+        vec![NextAction::new(
+            "astro_poll_candidates",
+            json!({ "source": "rubin_fink", "limit": 5 }),
+            "Inspect coordinates and catalog crossmatch for queued Fink alerts.",
+        )],
+    );
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
+async fn tool_scan_mpc_neocp(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
+    let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
+    let persist = args["persist"].as_bool().unwrap_or(true);
+    let connector = MpcNeocpConnector::new(ctx.http.clone());
+
+    let entries = match connector.fetch_entries().await {
+        Ok(e) => e,
+        Err(diag) => {
+            let env = AuxResponse::blocked(
+                format!("MPC NEOCP unreachable: {}", diag.root_cause),
+                json!({ "count": 0 }),
+                diag,
+                Vec::new(),
+            );
+            return Ok(serde_json::to_value(env).unwrap_or_default());
+        }
+    };
+    let total_live = entries.len();
+    let taurid_hits = entries
+        .iter()
+        .filter(|e| e.taurid_assessment.in_season_window && e.taurid_assessment.near_taurid_radiant)
+        .count();
+    let candidates = MpcNeocpConnector::entries_to_candidates(entries, limit);
+
+    if persist {
+        let store = CandidateStore::open(ctx.db_path()).map_err(|e| (-32603, e.to_string()))?;
+        for c in &candidates {
+            store.upsert(c).map_err(|e| (-32603, e.to_string()))?;
+        }
+    }
+
+    let summary = format!(
+        "Scanned live MPC NEOCP ({total_live} active unconfirmed NEOs, {taurid_hits} Taurid-corridor aligned); returned top {}",
+        candidates.len()
+    );
+    let env = AuxResponse::ok(
+        summary,
+        json!({
+            "total_live_neocp": total_live,
+            "taurid_aligned_count": taurid_hits,
+            "persisted": persist,
+            "candidates": candidates,
+        }),
+        vec![NextAction::new(
+            "astro_poll_candidates",
+            json!({ "domain": "taurid_swarm", "limit": 5 }),
+            "Inspect Taurid-stream aligned NEO candidates.",
+        )],
+    );
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,7 +572,7 @@ mod tests {
         assert!(ping["result"].is_object());
 
         let list = tools_list(&json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}));
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
 
         let dir = tempdir().unwrap();
         let ctx = Arc::new(AstroMcpContext::with_data_dir(dir.path().to_path_buf()).unwrap());

@@ -20,12 +20,13 @@ Tracking our progress from initial scaffold to autonomous, self-evolving cosmic 
 
 ---
 
-## Phase 2 — Live Hunters & Ephemeris Crossmatching 🚧 Next
-- [ ] **Minor Planet Center (MPC) & Taurid Swarm Sentinel:** Automated NEO/asteroid ephemeris cone checks so known solar system movers are cleanly separated from novel optical transients (preparing for 2032/2036 Taurid resonant swarm windows).
-- [ ] **Rubin / Fink Live Transient Detective:** End-to-end cutout pull (Fink science/template stamps or DESI reference) → Layer 1 triage → rendered VLM triplet → morning discovery digest.
-- [ ] **TESS Single-Transit Exoplanet Hunter:** MAST/TESS light-curve fetcher + `astro-sandbox` `lightkurve` PLD detrending & centroid-shift verification worker.
-- [ ] **NED & Pan-STARRS Connectors:** Additional crossmatch catalogs and multi-epoch archival cutouts.
-- [ ] **Standalone `install.sh`:** One-line installer supporting both standalone mode (`~/.apex-astro/`) and `ApexOS-RS` (`--apexos-dir` / `--with-astro`).
+## Phase 2 — Live Hunters & Ephemeris Crossmatching ✅ Core Shipped
+- [x] **Host-Galaxy Verdict Nuance:** Distinguishes extragalactic `HostGalaxyCandidate` (`otype=G/AGN/...` within `15"`) from known stellar matches (proven live on `ZTF26acibmps` `2.43"` off `SDSS J080300.27+252851.9`).
+- [x] **Minor Planet Center (MPC) NEOCP & Taurid Swarm Sentinel:** Live `neocp.txt` ingestion + automatic Taurid 7:2 Jupiter-resonant stream & radiant-corridor flagging (proven live flagging `Sar3033` at `8.3°` & `ZTF10IE` at `17.1°` from the Taurid radiant).
+- [x] **Rubin / Fink Live Transient Detective:** End-to-end live `Science`/`Template`/`Difference` `63×63` cutout fetch (`api.ztf.fink-portal.org/api/v1/cutouts`) → Layer 1 PSF-vs-cosmic-ray triage → pure-Rust VLM triplet PNG rendering (`apex-astro inspect-fink`, `astro_inspect_fink_object`).
+- [x] **NASA MAST / TESS Input Catalog & CSV Light-Curve Triage:** Live TIC cone search (`apex-astro tic`) + local CSV single-transit & Haar-wavelet scanner (`apex-astro inspect-lc`).
+- [x] **Standalone `install.sh`:** Idempotent installer supporting standalone mode (`~/.local/bin`, `~/.apex-astro/`), optional `--with-python` sandbox venv, and `--apexos-dir` hook.
+- [ ] **Follow-Up (Phase 2.5):** Full `lightkurve` PLD detrending worker script template, NED & Pan-STARRS cutouts, and automated morning discovery digest formatter.
 
 ---
 

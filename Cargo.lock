@@ -136,6 +136,7 @@ dependencies = [
  "anyhow",
  "astro-core",
  "async-trait",
+ "chrono",
  "reqwest",
  "serde",
  "serde_json",

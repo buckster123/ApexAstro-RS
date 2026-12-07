@@ -88,5 +88,28 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "astro_inspect_fink_object",
+            "description": "Fetch live Science, Template (Reference), and Difference cutouts from the Fink broker for a ZTF objectId, run Layer 1 PSF-vs-cosmic-ray triage, and render a real VLM [Science | Reference | Difference] PNG triplet.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["object_id"],
+                "properties": {
+                    "object_id": { "type": "string", "description": "ZTF alert objectId (e.g. ZTF26acibmps)" },
+                    "panel_size": { "type": "integer", "minimum": 64, "maximum": 512, "default": 192 }
+                }
+            }
+        }),
+        json!({
+            "name": "astro_scan_mpc_neocp",
+            "description": "Poll the live Minor Planet Center NEO Confirmation Page (neocp.txt), score unconfirmed Near-Earth Objects, and flag candidates aligned with the Taurid 7:2 resonant swarm corridor.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+                    "persist": { "type": "boolean", "default": true, "description": "Persist ranked NEO candidates into local SQLite triage queue" }
+                }
+            }
+        }),
     ]
 }

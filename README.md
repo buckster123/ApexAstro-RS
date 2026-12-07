@@ -9,7 +9,7 @@
 *Turn spare local hardware — or any AI coding harness — into an autonomous junior astronomer.*  
 *Pure Rust core · Confined Python sidecar · Native to [ApexOS-RS](https://github.com/buckster123/ApexOS-RS) & standalone via MCP/CLI.*
 
-[![status](https://img.shields.io/badge/status-phase_1_live-22c55e?style=for-the-badge)]()
+[![status](https://img.shields.io/badge/status-phase_2_live_sky-22c55e?style=for-the-badge)]()
 [![rust](https://img.shields.io/badge/Core-Pure_Rust-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![mcp](https://img.shields.io/badge/MCP-Antigravity_·_Claude_·_ApexOS-38bdf8?style=for-the-badge)](#wire-into-any-ai-harness-mcp)
 [![tiers](https://img.shields.io/badge/Hardware-Pi_Zero_to_DGX-8b5cf6?style=for-the-badge)](#hardware-tiers)
@@ -22,12 +22,12 @@
 
 ---
 
-## 🌌 Rendered by `astro-core` (Pure Rust)
+## 🌌 First Light — Real Live Supernova Rendered by `astro-core` (Pure Rust)
 
 <div align="center">
-  <img src="assets/demo-triplet.png" alt="ApexAstro-RS VLM Triplet: Science | Reference | Difference" width="720">
+  <img src="assets/live-ztf26acibmps-triplet.png" alt="Live ZTF26acibmps Supernova Triplet: Science | Reference | Difference" width="720">
   <br>
-  <sub><b><code>[Science | Reference | Difference]</code> VLM triplet rendered by <code>apex-astro triage-demo</code></b> — arcsinh stretch, target reticle, N/E orientation compass, diverging residual colormap (<code>peak_snr=23.57</code>, <code>cosmic_ray=false</code>). Zero Python, zero C libraries.</sub>
+  <sub><b>Real live Palomar ZTF supernova candidate <code>ZTF26acibmps</code> (Dec 2026) rendered by <code>apex-astro inspect-fink --object ZTF26acibmps</code></b> — <code>63×63</code> Science, Template &amp; Difference frames pulled from Fink, arcsinh-stretched in pure Rust, triaged at <code>peak_snr=24.78</code>, <code>sharpness=1.60</code> (<code>cosmic_ray=false</code>), and SIMBAD-matched as <code>HostGalaxyCandidate</code> <code>2.43"</code> off galaxy <code>SDSS J080300.27+252851.9</code>. Zero Python, zero C libraries.</sub>
 </div>
 
 ---
@@ -97,22 +97,28 @@ Generates synthetic Science/Reference FITS frames + a TESS single-transit light 
 ./target/release/apex-astro status --json
 ```
 
-### Live Public Queries (SIMBAD / Gaia DR3 / Fink Broker)
+### Live Public Queries (Fink / SIMBAD / MPC NEOCP / NASA MAST)
 ```bash
-# Parallel cone-search across SIMBAD TAP & VizieR Gaia DR3 (e.g., M87)
-./target/release/apex-astro crossmatch --ra 187.70593 --dec 12.39112 --radius-arcsec 15
+# Pull live ZTF/Rubin Early SN Ia candidates & render a real telescope triplet PNG
+./target/release/apex-astro scan --source fink --fink-class "Early SN Ia candidate" --limit 5
+./target/release/apex-astro inspect-fink --object ZTF26acibmps
 
-# Pull latest "Anomaly" alerts from the public Fink broker into your local SQLite queue
-./target/release/apex-astro scan --fink-class Anomaly --limit 10
-./target/release/apex-astro poll --min-surprise 0.6
+# Parallel cone-search across SIMBAD (auto-failover CDS → Harvard CfA) & VizieR Gaia DR3
+./target/release/apex-astro crossmatch --ra 120.75171 --dec 25.48065 --radius-arcsec 15
+
+# Scan live Minor Planet Center unconfirmed NEOs + Taurid resonant swarm sentinel
+./target/release/apex-astro scan --source mpc --limit 10
+
+# Cone-search NASA MAST TESS Input Catalog (TIC)
+./target/release/apex-astro tic --ra 330.79488 --dec 18.88432 --radius-arcsec 30
 ```
 
 ---
 
 ## 🔌 Wire into Any AI Harness (MCP)
 
-`apex-astro mcp --stdio` (or the dedicated `astro-mcp` binary) exposes 6 deterministic AUX tools:
-`astro_poll_candidates` · `astro_crossmatch_all` · `astro_inspect_timeseries` · `astro_render_triplet` · `astro_run_sandbox_script` · `astro_register_detector`
+`apex-astro mcp --stdio` (or the dedicated `astro-mcp` binary) exposes **8 deterministic AUX tools**:
+`astro_poll_candidates` · `astro_crossmatch_all` · `astro_inspect_fink_object` · `astro_scan_mpc_neocp` · `astro_inspect_timeseries` · `astro_render_triplet` · `astro_run_sandbox_script` · `astro_register_detector`
 
 #### Antigravity CLI (`~/.gemini/config/mcp_config.json`) or Claude Code
 ```json

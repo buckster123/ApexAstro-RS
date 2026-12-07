@@ -24,9 +24,11 @@ pub struct CatalogMatch {
 pub enum NoveltyVerdict {
     /// No catalog match within the search radius across all reachable catalogs.
     UnmatchedHighNovelty,
+    /// Positioned on or offset from a cataloged galaxy/AGN (classic extragalactic supernova / TDE signature).
+    HostGalaxyCandidate,
     /// Match found only at larger offset (> 3"), possible host galaxy or blend.
     PossibleHostOrBlend,
-    /// Tight positional match (<= 3") to a known cataloged object.
+    /// Tight positional match (<= 3") to a known stellar/point-source catalog object.
     KnownCatalogObject,
     /// Could not reach enough catalogs to judge novelty reliably.
     InconclusiveUpstreamBlocked,
@@ -96,6 +98,35 @@ pub async fn crossmatch_all(
     }
 }
 
+/// Returns `true` if a SIMBAD `otype_txt` denotes a galaxy or extragalactic host.
+pub fn is_extragalactic_otype(otype: &str) -> bool {
+    matches!(
+        otype.trim(),
+        "G" | "GiG"
+            | "GiC"
+            | "GiP"
+            | "BiC"
+            | "BClG"
+            | "EmG"
+            | "SBG"
+            | "LSB"
+            | "IG"
+            | "PaG"
+            | "rG"
+            | "cG"
+            | "AGN"
+            | "Sy1"
+            | "Sy2"
+            | "SyG"
+            | "LIN"
+            | "QSO"
+            | "H2G"
+            | "Galaxy"
+            | "GinGroup"
+            | "GinCl"
+    )
+}
+
 /// Determine novelty verdict from sorted matches and number of reachable catalogs.
 pub fn classify_verdict(matches: &[CatalogMatch], succeeded_catalogs: usize) -> NoveltyVerdict {
     if succeeded_catalogs == 0 {
@@ -103,6 +134,12 @@ pub fn classify_verdict(matches: &[CatalogMatch], succeeded_catalogs: usize) -> 
     }
     match matches.first() {
         None => NoveltyVerdict::UnmatchedHighNovelty,
+        Some(closest)
+            if is_extragalactic_otype(&closest.object_type)
+                && closest.separation_arcsec <= 15.0 =>
+        {
+            NoveltyVerdict::HostGalaxyCandidate
+        }
         Some(closest) if closest.separation_arcsec <= 3.0 => NoveltyVerdict::KnownCatalogObject,
         Some(_) => NoveltyVerdict::PossibleHostOrBlend,
     }
@@ -276,14 +313,22 @@ mod tests {
     #[test]
     fn parses_simbad_and_classifies_novelty() {
         let q = SkyCoord::new(150.0, 2.0).unwrap();
-        let fixture = r#"{"data": [["M  87", "AGN", 150.0002, 2.0001]]}"#;
-        let matches = parse_tap_json(fixture, "SIMBAD", q).unwrap();
-        assert_eq!(matches.len(), 1);
-        assert!(matches[0].separation_arcsec < 1.0);
+        let star_fixture = r#"{"data": [["HD 12345", "Star", 150.0002, 2.0001]]}"#;
+        let star_matches = parse_tap_json(star_fixture, "SIMBAD", q).unwrap();
+        assert_eq!(star_matches.len(), 1);
+        assert!(star_matches[0].separation_arcsec < 1.0);
         assert_eq!(
-            classify_verdict(&matches, 1),
+            classify_verdict(&star_matches, 1),
             NoveltyVerdict::KnownCatalogObject
         );
+
+        let gal_fixture = r#"{"data": [["SDSS J080300.27+252851.9", "G", 150.0006, 2.0003]]}"#;
+        let gal_matches = parse_tap_json(gal_fixture, "SIMBAD", q).unwrap();
+        assert_eq!(
+            classify_verdict(&gal_matches, 1),
+            NoveltyVerdict::HostGalaxyCandidate
+        );
+
         assert_eq!(
             classify_verdict(&[], 2),
             NoveltyVerdict::UnmatchedHighNovelty
