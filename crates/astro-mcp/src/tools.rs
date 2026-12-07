@@ -72,7 +72,7 @@ pub fn all_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "astro_register_detector",
-            "description": "Validate and register a declarative TOML/JSON Layer 1 triage policy (SNR cutoffs, cosmic-ray sharpness limit, single-transit sigma) for continuous anomaly filtering and self-evolution.",
+            "description": "Validate a declarative TOML/JSON Layer 1 triage policy against the offline precision/recall/F1 benchmark gate, promote it into <data_dir>/policies/ if it passes, and emit a ready-to-store Cerebro procedure handoff payload.",
             "inputSchema": {
                 "type": "object",
                 "required": ["name"],
@@ -84,7 +84,10 @@ pub fn all_tool_schemas() -> Vec<Value> {
                     "min_transit_dip_sigma": { "type": "number", "default": 4.0 },
                     "min_transit_points": { "type": "integer", "default": 3 },
                     "min_surprise_emit": { "type": "number", "default": 0.55 },
-                    "enable_local_onnx": { "type": "boolean", "default": true }
+                    "enable_local_onnx": { "type": "boolean", "default": true },
+                    "min_precision_gate": { "type": "number", "default": 0.75 },
+                    "min_recall_gate": { "type": "number", "default": 0.75 },
+                    "dry_run": { "type": "boolean", "default": false, "description": "Evaluate benchmark without persisting policy" }
                 }
             }
         }),
@@ -145,6 +148,25 @@ pub fn all_tool_schemas() -> Vec<Value> {
                     "min_surprise": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.45 },
                     "per_domain_limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
                     "save": { "type": "boolean", "default": true }
+                }
+            }
+        }),
+        json!({
+            "name": "astro_inspect_waterfall",
+            "description": "Domain-agnostic radio / RTL-SDR spectrogram anomaly scorer: suppresses persistent narrowband RFI carriers per frequency channel, detects transient meteor-scatter pings or broadband bursts, and renders a plasma waterfall PNG.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["power_db"],
+                "properties": {
+                    "power_db": {
+                        "type": "array",
+                        "description": "2D array [n_time][n_freq] of power values in dB",
+                        "items": { "type": "array", "items": { "type": "number" } }
+                    },
+                    "freq_start_mhz": { "type": "number", "default": 143.0 },
+                    "freq_step_mhz": { "type": "number", "default": 0.005 },
+                    "time_step_secs": { "type": "number", "default": 0.25 },
+                    "output_name": { "type": "string", "default": "waterfall.png" }
                 }
             }
         }),

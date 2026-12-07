@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use astro_core::fits::read_fits_2d;
 use astro_core::{
-    build_morning_digest, export_candidates_jsonl, render_cutout_png, render_triplet_png,
-    AuxResponse, CandidateFilter, CandidatePacket, CandidateStore, DomainTag, Epoch,
-    HonestDiagnostic, NextAction, SignalModality, SkyCoord, TimeSeries, TripletOptions,
+    build_morning_digest, export_candidates_jsonl, policy_to_cerebro_procedure, render_cutout_png,
+    render_triplet_png, render_waterfall_png, AuxResponse, CandidateFilter, CandidatePacket,
+    CandidateStore, DomainTag, Epoch, HonestDiagnostic, NextAction, SignalModality, SkyCoord,
+    Spectrogram, TimeSeries, TripletOptions,
 };
 use astro_ingest::{
     assess_taurid_swarm, crossmatch_all, DesiCutoutFetcher, FinkTransientConnector,
@@ -14,8 +15,8 @@ use astro_ingest::{
 };
 use astro_sandbox::{run_python_script, SandboxConfig};
 use astro_triage::{
-    resolve_cutout_embedder, score_cutout_pair, score_timeseries, CutoutAnomalyMiner, CutoutSample,
-    OnnxModelConfig, PolicyStore, TriagePolicy,
+    evaluate_policy, resolve_cutout_embedder, score_cutout_pair, score_timeseries, score_waterfall,
+    CutoutAnomalyMiner, CutoutSample, OnnxModelConfig, PolicyStore, TriagePolicy,
 };
 use serde_json::{json, Value};
 
@@ -121,6 +122,7 @@ async fn route(
         "astro_scan_mpc_neocp" => tool_scan_mpc_neocp(args, &ctx).await,
         "astro_mine_cutouts" => tool_mine_cutouts(args, &ctx).await,
         "astro_morning_digest" => tool_morning_digest(args, &ctx),
+        "astro_inspect_waterfall" => tool_inspect_waterfall(args, &ctx),
         other => Err((-32601, format!("unknown tool: {other}"))),
     }
 }
@@ -411,30 +413,90 @@ fn tool_register_detector(args: &Value, ctx: &AstroMcpContext) -> Result<Value, 
             .unwrap_or(defaults.enable_local_onnx),
     };
 
-    let store = PolicyStore::new(ctx.policies_dir());
-    let path = store.save(&policy).map_err(|e| (-32602, e.to_string()))?;
+    let min_prec = args["min_precision_gate"]
+        .as_f64()
+        .unwrap_or(0.75)
+        .clamp(0.0, 1.0);
+    let min_rec = args["min_recall_gate"]
+        .as_f64()
+        .unwrap_or(0.75)
+        .clamp(0.0, 1.0);
+    let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+
+    policy.validate().map_err(|e| (-32602, e.to_string()))?;
+    let bench = evaluate_policy(&policy, min_prec, min_rec);
     let onnx_active = policy.onnx_active_for_tier(ctx.tier);
 
-    let env = AuxResponse::ok(
-        format!(
-            "Registered Layer 1 detector policy '{}' at {} (tier={}, onnx_active={})",
+    if !bench.passed_gate {
+        let diag = HonestDiagnostic {
+            upstream: "policy_benchmark_gate".into(),
+            http_status: None,
+            root_cause: format!(
+                "detector policy '{}' failed validation gate: precision={:.3} (min {:.2}), recall={:.3} (min {:.2}), FP={}, FN={}",
+                policy.name, bench.precision, min_prec, bench.recall, min_rec, bench.false_positives, bench.false_negatives
+            ),
+            retry_after_secs: None,
+            fallback_hint: Some(
+                "Tune min_cutout_snr, max_cosmic_ray_sharpness, or min_transit_points and re-test with dry_run=true."
+                    .into(),
+            ),
+        };
+        let env = AuxResponse::blocked(
+            format!(
+                "Rejected detector policy '{}': failed precision/recall gate (P={:.2}, R={:.2}, F1={:.2})",
+                policy.name, bench.precision, bench.recall, bench.f1_score
+            ),
+            json!({ "policy": policy, "benchmark": bench, "promoted": false }),
+            diag,
+            Vec::new(),
+        );
+        return Ok(serde_json::to_value(env).unwrap_or_default());
+    }
+
+    let saved_path = if dry_run {
+        None
+    } else {
+        let store = PolicyStore::new(ctx.policies_dir());
+        let path = store.save(&policy).map_err(|e| (-32602, e.to_string()))?;
+        Some(path.display().to_string())
+    };
+    let policy_toml = toml::to_string_pretty(&policy).unwrap_or_default();
+    let cerebro_handoff = policy_to_cerebro_procedure(
+        &policy.name,
+        &policy_toml,
+        bench.precision,
+        bench.recall,
+        bench.f1_score,
+        "CASTOR",
+    );
+
+    let env =
+        AuxResponse::ok(
+            format!(
+            "{} Layer 1 detector policy '{}' (P={:.2}, R={:.2}, F1={:.2}, tier={}, onnx_active={})",
+            if dry_run { "Validated (dry-run)" } else { "Promoted" },
             policy.name,
-            path.display(),
+            bench.precision,
+            bench.recall,
+            bench.f1_score,
             ctx.tier.as_str(),
             onnx_active
         ),
-        json!({
-            "policy": policy,
-            "path": path.display().to_string(),
-            "tier": ctx.tier.as_str(),
-            "onnx_active": onnx_active
-        }),
-        vec![NextAction::new(
-            "astro_poll_candidates",
-            json!({ "min_surprise": policy.min_surprise_emit }),
-            "Poll candidates meeting the newly registered policy threshold.",
-        )],
-    );
+            json!({
+                "policy": policy,
+                "benchmark": bench,
+                "promoted": !dry_run,
+                "path": saved_path,
+                "tier": ctx.tier.as_str(),
+                "onnx_active": onnx_active,
+                "cerebro_handoff": cerebro_handoff,
+            }),
+            vec![NextAction::new(
+                "astro_poll_candidates",
+                json!({ "min_surprise": policy.min_surprise_emit }),
+                "Poll candidates meeting the validated detector policy threshold.",
+            )],
+        );
     Ok(serde_json::to_value(env).unwrap_or_default())
 }
 
@@ -762,6 +824,78 @@ fn tool_morning_digest(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i3
     Ok(serde_json::to_value(env).unwrap_or_default())
 }
 
+fn tool_inspect_waterfall(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
+    let rows = args["power_db"].as_array().ok_or_else(|| {
+        (
+            -32602,
+            "power_db (2D number array [n_time][n_freq]) is required".into(),
+        )
+    })?;
+    let n_time = rows.len();
+    if n_time < 4 {
+        return Err((-32602, "power_db must have at least 4 time rows".into()));
+    }
+    let n_freq = rows[0].as_array().map(Vec::len).unwrap_or(0);
+    if n_freq < 4 {
+        return Err((
+            -32602,
+            "power_db must have at least 4 frequency bins".into(),
+        ));
+    }
+    let mut flat = Vec::with_capacity(n_time * n_freq);
+    for r in rows {
+        let cols = r
+            .as_array()
+            .ok_or_else(|| (-32602, "each row in power_db must be an array".into()))?;
+        if cols.len() != n_freq {
+            return Err((-32602, "inconsistent row width in power_db".into()));
+        }
+        for c in cols {
+            flat.push(c.as_f64().unwrap_or(f64::NAN));
+        }
+    }
+
+    let freq_start = args["freq_start_mhz"].as_f64().unwrap_or(143.0);
+    let freq_step = args["freq_step_mhz"].as_f64().unwrap_or(0.005);
+    let time_step = args["time_step_secs"].as_f64().unwrap_or(0.25);
+    let spec = Spectrogram::new(n_time, n_freq, freq_start, freq_step, time_step, flat)
+        .map_err(|e| (-32602, e.to_string()))?;
+
+    let triage =
+        score_waterfall(&spec, &TriagePolicy::default()).map_err(|e| (-32603, e.to_string()))?;
+
+    let raw_name = args["output_name"].as_str().unwrap_or("waterfall.png");
+    let safe: String = raw_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
+        .collect();
+    let filename = if safe.ends_with(".png") {
+        safe
+    } else {
+        format!("{safe}.png")
+    };
+    let out_path = ctx.artifacts_dir().join(filename);
+    let png =
+        render_waterfall_png(&spec, &out_path, 512, 320).map_err(|e| (-32603, e.to_string()))?;
+
+    let summary = format!(
+        "Inspected {}x{} waterfall: peak {:.2}σ at {:.4} MHz (t={:.2}s), {} RFI ch suppressed, surprise={:.3}",
+        n_time,
+        n_freq,
+        triage.peak_snr,
+        triage.peak_freq_mhz,
+        triage.peak_time_sec,
+        triage.persistent_rfi_channels,
+        triage.score.surprise
+    );
+    let env = AuxResponse::ok(
+        summary,
+        json!({ "waterfall": png, "triage": triage }),
+        Vec::new(),
+    );
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,7 +912,7 @@ mod tests {
         assert!(ping["result"].is_object());
 
         let list = tools_list(&json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}));
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
 
         let dir = tempdir().unwrap();
         let ctx = Arc::new(AstroMcpContext::with_data_dir(dir.path().to_path_buf()).unwrap());

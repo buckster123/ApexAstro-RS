@@ -1,0 +1,10 @@
+[Unit]
+Description=Run ApexAstro-RS Nightly Discovery Digest at 05:30 UTC
+
+[Timer]
+OnCalendar=*-*-* 05:30:00 UTC
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

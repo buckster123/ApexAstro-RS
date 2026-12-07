@@ -38,8 +38,9 @@ Tracking our progress from initial scaffold to autonomous, self-evolving cosmic 
 
 ---
 
-## Phase 4 — ApexOS-RS Deep Integration & Beyond Optical Astronomy
-- [ ] Native `CerebroCortex` episode & graded procedure persistence (nightly `dream_run` consolidation of false-positive rules across the colony mesh).
-- [ ] Tier-aware colony offloading (Pi 5 kiosk polls alerts at ~40 MB RSS, dispatches ONNX/VLM/Python batches to GPU nodes).
-- [ ] Self-evolving detector loop (agents tune declarative TOML policies and validate precision/recall against offline benchmark fixtures).
-- [ ] Domain expansion via `ObservationTensor` / `Spectrogram`: **NEO Surveyor**, **Nancy Grace Roman**, **RTL-SDR radio astronomy / meteor-scatter waterfalls**, and terrestrial sensor feeds.
+## Phase 4 — ApexOS-RS Integration, Self-Evolving Filters & Beyond Optical Astronomy ✅ Core Shipped
+- [x] **Self-Evolving Detector Benchmark Gate (`astro-triage::benchmark`, `apex-astro bench`):** Deterministic 10-case precision/recall/F1 validation suite gating `astro_register_detector` so noisy or broken policies are rejected before promotion.
+- [x] **Zero-Coupling Cerebro / Colony Handoffs (`astro-core::colony`):** Formats discoveries and validated TOML detector policies into exact `cerebro-mcp` `remember` / `store_procedure` payloads while keeping standalone mode zero-dependency.
+- [x] **Domain-Agnostic `Spectrogram` & Radio/SDR Waterfall Scorer (`astro-triage::waterfall`, `astro_inspect_waterfall`, `apex-astro waterfall-demo`):** Proves `ObservationTensor` beyond optical astronomy with per-channel RFI carrier rejection, meteor-scatter/FRB burst detection, and plasma PNG waterfall rendering.
+- [x] **Automated Nightly Operations (`deploy/` & `install.sh`):** Added hardened `deploy/apex-astro-digest.{service,timer}` and `--onnx` / `--with-python` / `--apexos-dir` flags in `install.sh`.
+- [ ] **Next (Colony Field Dogfooding):** Wire `Callosum-RS` + live `ApexOS-RS` node dogfooding over the colony mesh so a resident ApexOS node drives `astro-mcp` autonomously and files real field reports.

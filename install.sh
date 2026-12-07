@@ -9,6 +9,7 @@ BIN_DIR="${APEX_ASTRO_BIN_DIR:-$HOME/.local/bin}"
 DATA_DIR="${APEX_ASTRO_DATA_DIR:-$HOME/.apex-astro}"
 APEXOS_DIR=""
 WITH_PYTHON_VENV=0
+WITH_ONNX=0
 
 usage() {
   cat <<'EOF'
@@ -19,6 +20,7 @@ Options:
   --data-dir <DIR>      Initialize ApexAstro data dir (default: ~/.apex-astro)
   --apexos-dir <DIR>    Print/stage ApexOS-RS plugins.toml snippet for DIR
   --with-python         Create optional ~/.apex-astro/.venv with astropy/lightkurve/astroquery
+  --onnx                Build with optional ONNX Runtime (`ort`) triage engine enabled
   -h, --help            Show this help message
 EOF
 }
@@ -29,13 +31,20 @@ while [[ $# -gt 0 ]]; do
     --data-dir) DATA_DIR="$2"; shift 2 ;;
     --apexos-dir) APEXOS_DIR="$2"; shift 2 ;;
     --with-python) WITH_PYTHON_VENV=1; shift ;;
+    --onnx) WITH_ONNX=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
 done
 
-echo "==> Building ApexAstro-RS release binaries (apex-astro + astro-mcp)..."
-cargo build --manifest-path "$REPO_DIR/Cargo.toml" --release --bin apex-astro --bin astro-mcp
+CARGO_FEATURES=()
+if [[ "$WITH_ONNX" -eq 1 ]]; then
+  CARGO_FEATURES=(--features onnx)
+  echo "==> Building ApexAstro-RS release binaries WITH --features onnx..."
+else
+  echo "==> Building ApexAstro-RS release binaries (pure Rust, zero ONNX bloat)..."
+fi
+cargo build --manifest-path "$REPO_DIR/Cargo.toml" --release "${CARGO_FEATURES[@]}" --bin apex-astro --bin astro-mcp
 
 mkdir -p "$BIN_DIR" "$DATA_DIR/artifacts" "$DATA_DIR/policies"
 install -m 0755 "$REPO_DIR/target/release/apex-astro" "$BIN_DIR/apex-astro"

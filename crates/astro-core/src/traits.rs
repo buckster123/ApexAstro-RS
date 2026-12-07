@@ -239,6 +239,85 @@ impl TimeSeriesSignal for TimeSeries {
     }
 }
 
+/// Concrete 2D time-frequency spectrogram tensor (e.g., RTL-SDR radio astronomy,
+/// meteor-scatter waterfalls, or seismic/infrasound feeds) implementing `ObservationTensor`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Spectrogram {
+    /// Number of frequency bins (columns).
+    pub n_freq: usize,
+    /// Number of time steps (rows).
+    pub n_time: usize,
+    /// Start frequency of bin 0 in MHz.
+    pub freq_start_mhz: f64,
+    /// Frequency spacing per bin in MHz.
+    pub freq_step_mhz: f64,
+    /// Integration time per row in seconds.
+    pub time_step_secs: f64,
+    /// Row-major power values (`n_time * n_freq`, row = time, col = freq).
+    pub power_db: Vec<f64>,
+    #[serde(skip)]
+    shape_cache: [usize; 2],
+}
+
+impl Spectrogram {
+    pub fn new(
+        n_time: usize,
+        n_freq: usize,
+        freq_start_mhz: f64,
+        freq_step_mhz: f64,
+        time_step_secs: f64,
+        power_db: Vec<f64>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            power_db.len() == n_time * n_freq,
+            "Spectrogram length ({}) does not match {}x{} ({})",
+            power_db.len(),
+            n_time,
+            n_freq,
+            n_time * n_freq
+        );
+        Ok(Self {
+            n_freq,
+            n_time,
+            freq_start_mhz,
+            freq_step_mhz,
+            time_step_secs,
+            power_db,
+            shape_cache: [n_time, n_freq],
+        })
+    }
+
+    pub fn get(&self, t_idx: usize, f_idx: usize) -> Option<f64> {
+        if t_idx < self.n_time && f_idx < self.n_freq {
+            self.power_db.get(t_idx * self.n_freq + f_idx).copied()
+        } else {
+            None
+        }
+    }
+
+    pub fn freq_mhz(&self, f_idx: usize) -> f64 {
+        self.freq_start_mhz + (f_idx as f64) * self.freq_step_mhz
+    }
+
+    pub fn time_sec(&self, t_idx: usize) -> f64 {
+        (t_idx as f64) * self.time_step_secs
+    }
+}
+
+impl ObservationTensor for Spectrogram {
+    fn shape(&self) -> &[usize] {
+        &self.shape_cache
+    }
+
+    fn as_slice(&self) -> &[f64] {
+        &self.power_db
+    }
+
+    fn modality(&self) -> SignalModality {
+        SignalModality::Spectrogram
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

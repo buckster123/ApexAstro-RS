@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use image::{Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 
-use crate::traits::Image2D;
+use crate::traits::{Image2D, Spectrogram};
 
 /// Rendering configuration for `[Science | Reference | Difference]` PNG triplets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +94,77 @@ pub fn render_cutout_png(
         median: (stats.median * 10_000.0).round() / 10_000.0,
         sigma: (stats.sigma * 10_000.0).round() / 10_000.0,
     })
+}
+
+/// Render a 2D radio/SDR `Spectrogram` waterfall to a VLM-ready PNG (plasma-like dark colormap).
+pub fn render_waterfall_png(
+    spec: &Spectrogram,
+    output_path: impl AsRef<Path>,
+    width: u32,
+    height: u32,
+) -> Result<CutoutPngMetadata> {
+    let w = width.clamp(128, 1024);
+    let h = height.clamp(96, 768);
+    let mut valid: Vec<f64> = spec
+        .power_db
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    valid.sort_by(|a, b| a.total_cmp(b));
+    let vmin = percentile_sorted(&valid, 5.0);
+    let vmax = percentile_sorted(&valid, 99.5);
+    let span = (vmax - vmin).max(1e-9);
+
+    let mut canvas = RgbImage::new(w, h);
+    for py in 0..h {
+        let t_idx = ((py as usize * spec.n_time) / h as usize).min(spec.n_time.saturating_sub(1));
+        for px in 0..w {
+            let f_idx =
+                ((px as usize * spec.n_freq) / w as usize).min(spec.n_freq.saturating_sub(1));
+            let val = spec.get(t_idx, f_idx).unwrap_or(vmin);
+            let norm = ((val - vmin) / span).clamp(0.0, 1.0);
+            canvas.put_pixel(px, py, plasma_rgb(norm));
+        }
+    }
+
+    if let Some(parent) = output_path.as_ref().parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed creating waterfall directory {}", parent.display())
+            })?;
+        }
+    }
+    canvas.save(output_path.as_ref()).with_context(|| {
+        format!(
+            "failed saving waterfall PNG to {}",
+            output_path.as_ref().display()
+        )
+    })?;
+
+    let stats = robust_stats(&valid);
+    Ok(CutoutPngMetadata {
+        path: output_path.as_ref().display().to_string(),
+        width: w,
+        height: h,
+        median: (stats.median * 10_000.0).round() / 10_000.0,
+        sigma: (stats.sigma * 10_000.0).round() / 10_000.0,
+    })
+}
+
+fn plasma_rgb(t: f64) -> Rgb<u8> {
+    let t = t.clamp(0.0, 1.0);
+    let (r, g, b) = if t < 0.35 {
+        let k = t / 0.35;
+        (12.0 + 78.0 * k, 8.0 + 22.0 * k, 32.0 + 118.0 * k)
+    } else if t < 0.70 {
+        let k = (t - 0.35) / 0.35;
+        (90.0 + 135.0 * k, 30.0 + 55.0 * k, 150.0 - 40.0 * k)
+    } else {
+        let k = (t - 0.70) / 0.30;
+        (225.0 + 30.0 * k, 85.0 + 160.0 * k, 110.0 - 50.0 * k)
+    };
+    Rgb([r.round() as u8, g.round() as u8, b.round() as u8])
 }
 
 /// Compact metadata returned alongside the saved triplet PNG path (never raw pixels).

@@ -9,7 +9,7 @@
 *Turn spare local hardware — or any AI coding harness — into an autonomous junior astronomer.*  
 *Pure Rust core · Confined Python sidecar · Native to [ApexOS-RS](https://github.com/buckster123/ApexOS-RS) & standalone via MCP/CLI.*
 
-[![status](https://img.shields.io/badge/status-phase_3_live_sky-22c55e?style=for-the-badge)]()
+[![status](https://img.shields.io/badge/status-v0.1_·_phases_1--4_complete-22c55e?style=for-the-badge)]()
 [![rust](https://img.shields.io/badge/Core-Pure_Rust-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![mcp](https://img.shields.io/badge/MCP-Antigravity_·_Claude_·_ApexOS-38bdf8?style=for-the-badge)](#wire-into-any-ai-harness-mcp)
 [![tiers](https://img.shields.io/badge/Hardware-Pi_Zero_to_DGX-8b5cf6?style=for-the-badge)](#hardware-tiers)
@@ -115,14 +115,18 @@ Generates synthetic Science/Reference FITS frames + a TESS single-transit light 
 # Mine archival DESI Legacy cutouts (CAS/Gini/M20 morphology or --features onnx) + Morning Digest
 ./target/release/apex-astro mine-desi --size 96 --render-top 2
 ./target/release/apex-astro digest
+
+# Self-evolving detector precision/recall benchmark + domain-agnostic RTL-SDR waterfall demo
+./target/release/apex-astro bench
+./target/release/apex-astro waterfall-demo
 ```
 
 ---
 
 ## 🔌 Wire into Any AI Harness (MCP)
 
-`apex-astro mcp --stdio` (or the dedicated `astro-mcp` binary) exposes **10 deterministic AUX tools**:
-`astro_poll_candidates` · `astro_crossmatch_all` · `astro_inspect_fink_object` · `astro_scan_mpc_neocp` · `astro_mine_cutouts` · `astro_morning_digest` · `astro_inspect_timeseries` · `astro_render_triplet` · `astro_run_sandbox_script` · `astro_register_detector`
+`apex-astro mcp --stdio` (or the dedicated `astro-mcp` binary) exposes **11 deterministic AUX tools**:
+`astro_poll_candidates` · `astro_crossmatch_all` · `astro_inspect_fink_object` · `astro_scan_mpc_neocp` · `astro_mine_cutouts` · `astro_morning_digest` · `astro_inspect_timeseries` · `astro_inspect_waterfall` · `astro_render_triplet` · `astro_run_sandbox_script` · `astro_register_detector`
 
 #### Antigravity CLI (`~/.gemini/config/mcp_config.json`) or Claude Code
 ```json

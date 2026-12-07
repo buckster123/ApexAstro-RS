@@ -1,0 +1,19 @@
+[Unit]
+Description=ApexAstro-RS Nightly Scan & Morning Discovery Digest
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=apexastro
+Group=apexastro
+Environment=APEX_TIER=standard
+Environment=APEX_ASTRO_DATA_DIR=/var/lib/apex-astro
+Environment=RUST_LOG=info
+StateDirectory=apex-astro
+ExecStart=/bin/sh -c '/usr/local/bin/apex-astro scan --source fink --limit 15 && /usr/local/bin/apex-astro scan --source mpc --limit 15 && /usr/local/bin/apex-astro digest'
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=/var/lib/apex-astro

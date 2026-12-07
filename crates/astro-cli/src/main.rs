@@ -6,9 +6,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use astro_core::fits::encode_fits_f32;
 use astro_core::{
-    build_morning_digest, export_candidates_jsonl, render_cutout_png, render_triplet_png,
-    AuxResponse, CandidateFilter, CandidatePacket, CandidateStore, DomainTag, Epoch, HardwareTier,
-    Image2D, NextAction, SignalModality, SkyCoord, TimeSeries, TripletOptions,
+    build_morning_digest, candidate_to_cerebro_memory, export_candidates_jsonl, render_cutout_png,
+    render_triplet_png, render_waterfall_png, AuxResponse, CandidateFilter, CandidatePacket,
+    CandidateStore, DomainTag, Epoch, HardwareTier, Image2D, NextAction, SignalModality, SkyCoord,
+    Spectrogram, TimeSeries, TripletOptions,
 };
 use astro_ingest::{
     assess_taurid_swarm, crossmatch_all, parse_lightcurve_csv, AstroHttpClient, DesiCutoutFetcher,
@@ -17,8 +18,8 @@ use astro_ingest::{
 use astro_mcp::{serve_stdio, AstroMcpContext};
 use astro_sandbox::{probe_sandbox, SandboxConfig};
 use astro_triage::{
-    resolve_cutout_embedder, score_cutout_pair, score_timeseries, CutoutAnomalyMiner, CutoutSample,
-    OnnxModelConfig, TriagePolicy,
+    evaluate_policy, resolve_cutout_embedder, score_cutout_pair, score_timeseries, score_waterfall,
+    CutoutAnomalyMiner, CutoutSample, OnnxModelConfig, TriagePolicy,
 };
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -134,6 +135,21 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Run the offline self-evolution precision/recall/F1 benchmark gate on a triage policy
+    Bench {
+        /// Optional path to a TOML TriagePolicy file (defaults to TriagePolicy::default())
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.80)]
+        min_precision: f64,
+        #[arg(long, default_value_t = 0.80)]
+        min_recall: f64,
+    },
+    /// Run a domain-agnostic RTL-SDR meteor-scatter radio waterfall demo (RFI rejection + plasma PNG + Cerebro handoff)
+    WaterfallDemo {
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -190,6 +206,12 @@ async fn main() -> Result<()> {
             per_domain,
             out,
         } => cmd_digest(&data_dir, min_surprise, per_domain, out, cli.json),
+        Commands::Bench {
+            policy,
+            min_precision,
+            min_recall,
+        } => cmd_bench(policy.as_deref(), min_precision, min_recall, cli.json),
+        Commands::WaterfallDemo { out_dir } => cmd_waterfall_demo(&data_dir, out_dir, cli.json),
     }
 }
 
@@ -900,6 +922,141 @@ fn cmd_digest(
         println!("{}", report.markdown);
         println!("Saved digest : {}", md_path.display());
         println!("JSONL export : {}", export_path.display());
+    }
+    Ok(())
+}
+
+fn cmd_bench(
+    policy_path: Option<&Path>,
+    min_precision: f64,
+    min_recall: f64,
+    as_json: bool,
+) -> Result<()> {
+    let policy: TriagePolicy = match policy_path {
+        Some(p) => {
+            let raw = std::fs::read_to_string(p)?;
+            toml::from_str(&raw)?
+        }
+        None => TriagePolicy::default(),
+    };
+    policy.validate()?;
+    let report = evaluate_policy(&policy, min_precision, min_recall);
+
+    if as_json {
+        let env = AuxResponse::ok(
+            format!(
+                "Policy '{}' benchmark: passed={} (P={:.3}, R={:.3}, F1={:.3})",
+                report.policy_name,
+                report.passed_gate,
+                report.precision,
+                report.recall,
+                report.f1_score
+            ),
+            report,
+            Vec::new(),
+        );
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!(
+            "Detector Benchmark '{}' ({} cases): {}",
+            report.policy_name,
+            report.total_cases,
+            if report.passed_gate { "PASS" } else { "FAIL" }
+        );
+        println!(
+            "  Precision : {:.3} (gate >= {:.2}) | TP={} FP={}",
+            report.precision,
+            report.min_precision_gate,
+            report.true_positives,
+            report.false_positives
+        );
+        println!(
+            "  Recall    : {:.3} (gate >= {:.2}) | TN={} FN={}",
+            report.recall, report.min_recall_gate, report.true_negatives, report.false_negatives
+        );
+        println!("  F1 Score  : {:.3}", report.f1_score);
+        for f in &report.failed_cases {
+            println!(
+                "  [FAIL] {} ({}) expected={} predicted={} snr={:.2} surprise={:.3}",
+                f.case_id, f.modality, f.expected_positive, f.predicted_positive, f.snr, f.surprise
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_waterfall_demo(data_dir: &Path, out_dir: Option<PathBuf>, as_json: bool) -> Result<()> {
+    let nt = 60usize;
+    let nf = 96usize;
+    let mut power = Vec::with_capacity(nt * nf);
+    for t in 0..nt {
+        for f in 0..nf {
+            let noise = synthetic_sky_noise(f as u64, t as u64, 0x5D80_0001) * 1.1;
+            // Two persistent terrestrial RFI carriers (ch 18 and ch 74)
+            let rfi = if f == 18 || f == 74 { 21.0 } else { 0.0 };
+            // Transient GRAVES 143.05 MHz meteor-scatter echo ping around t=28..33, f=48..50
+            let dt = (t as f64 - 30.0) / 2.2;
+            let df = (f as f64 - 49.0) / 1.1;
+            let ping = 24.0 * (-(dt * dt + df * df)).exp();
+            power.push(-88.0 + noise + rfi + ping);
+        }
+    }
+    let spec = Spectrogram::new(nt, nf, 143.0, 0.001, 0.2, power)?;
+    let triage = score_waterfall(&spec, &TriagePolicy::default())?;
+
+    let artifacts = out_dir.unwrap_or_else(|| data_dir.join("artifacts"));
+    let png_path = artifacts.join("demo_meteor_waterfall.png");
+    let png = render_waterfall_png(&spec, &png_path, 576, 360)?;
+
+    let mut pkt = CandidatePacket::new(
+        "DEMO-SDR-METEOR-001",
+        "rtlsdr_graves_demo",
+        DomainTag::RadioWaterfall,
+        SignalModality::Spectrogram,
+        Epoch::now(),
+        triage.score.clone(),
+        format!(
+            "GRAVES 143.05 MHz meteor-scatter ping at {:.4} MHz (t={:.2}s, peak {:.1}σ, {} RFI ch suppressed)",
+            triage.peak_freq_mhz,
+            triage.peak_time_sec,
+            triage.peak_snr,
+            triage.persistent_rfi_channels
+        ),
+    );
+    pkt.artifact_paths = vec![png.path.clone()];
+    pkt.metrics = serde_json::to_value(&triage)?;
+
+    let store = CandidateStore::open(data_dir.join("candidates.db"))?;
+    store.upsert(&pkt)?;
+    let cerebro_handoff = candidate_to_cerebro_memory(&pkt, "CASTOR");
+
+    if as_json {
+        let env = AuxResponse::ok(
+            format!(
+                "Radio waterfall demo complete: detected {:.1}σ ping at {:.4} MHz ({} RFI ch suppressed)",
+                triage.peak_snr, triage.peak_freq_mhz, triage.persistent_rfi_channels
+            ),
+            json!({
+                "waterfall": png,
+                "triage": triage,
+                "candidate_id": pkt.id,
+                "cerebro_handoff": cerebro_handoff,
+            }),
+            Vec::new(),
+        );
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!("Radio / SDR Waterfall Demo (GRAVES 143.05 MHz meteor-scatter):");
+        println!("  Waterfall PNG : {}", png.path);
+        println!(
+            "  Detection     : {:.4} MHz @ t={:.2}s | peak_snr={:.2} | surprise={:.3} | RFI suppressed={}",
+            triage.peak_freq_mhz,
+            triage.peak_time_sec,
+            triage.peak_snr,
+            triage.score.surprise,
+            triage.persistent_rfi_channels
+        );
+        println!("  Flags         : {:?}", triage.score.flags);
     }
     Ok(())
 }
