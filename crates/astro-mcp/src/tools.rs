@@ -13,7 +13,8 @@ pub fn all_tool_schemas() -> Vec<Value> {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
                     "min_surprise": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
                     "domain": { "type": "string", "description": "Optional domain tag filter (e.g. optical_transient, single_transit_exoplanet)" },
-                    "source": { "type": "string", "description": "Optional connector source filter (e.g. rubin_fink, tess_mast)" }
+                    "source": { "type": "string", "description": "Optional connector source filter (e.g. rubin_fink, tess_mast)" },
+                    "dedupe": { "type": "boolean", "default": true, "description": "Deduplicate recurring scans by (source, source_id) keeping latest epoch; set false to inspect multi-epoch motion history" }
                 }
             }
         }),

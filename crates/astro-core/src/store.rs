@@ -126,7 +126,7 @@ impl CandidateStore {
 
     /// Poll top-ranked candidates ordered by descending surprise score.
     pub fn poll(&self, filter: &CandidateFilter) -> Result<Vec<CandidatePacket>> {
-        let limit = filter.limit.unwrap_or(10).min(100) as i64;
+        let limit = filter.limit.unwrap_or(10).min(500) as i64;
         let min_surprise = filter.min_surprise.unwrap_or(0.0);
 
         let mut sql = String::from(

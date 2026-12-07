@@ -33,13 +33,56 @@ pub struct DigestReport {
     pub saved_path: Option<String>,
 }
 
-/// Build a Morning Discovery Digest from ranked candidates.
+/// Deduplicate multi-epoch scans by `(source, source_id)`, keeping the latest
+/// observation (`created_at`, then `epoch.mjd`, then `surprise`) while preserving
+/// any rendered `artifact_paths` from earlier rows if the latest row lacks them.
+/// Returns candidates sorted by descending `surprise`.
+pub fn dedupe_latest_by_source(candidates: Vec<CandidatePacket>) -> Vec<CandidatePacket> {
+    let mut best: BTreeMap<(String, String), CandidatePacket> = BTreeMap::new();
+    for c in candidates {
+        let key = (c.source.clone(), c.source_id.clone());
+        match best.get_mut(&key) {
+            None => {
+                best.insert(key, c);
+            }
+            Some(existing) => {
+                let c_newer = (c.created_at, c.epoch.mjd.to_bits())
+                    > (existing.created_at, existing.epoch.mjd.to_bits())
+                    || (c.created_at == existing.created_at
+                        && c.epoch.mjd == existing.epoch.mjd
+                        && c.score.surprise > existing.score.surprise);
+                if c_newer {
+                    let prev_artifacts = std::mem::take(&mut existing.artifact_paths);
+                    *existing = c;
+                    if existing.artifact_paths.is_empty() {
+                        existing.artifact_paths = prev_artifacts;
+                    }
+                } else if existing.artifact_paths.is_empty() && !c.artifact_paths.is_empty() {
+                    existing.artifact_paths = c.artifact_paths;
+                }
+            }
+        }
+    }
+    let mut out: Vec<CandidatePacket> = best.into_values().collect();
+    out.sort_by(|a, b| {
+        b.score
+            .surprise
+            .total_cmp(&a.score.surprise)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+    });
+    out
+}
+
+/// Build a Morning Discovery Digest from ranked candidates (deduplicated by
+/// `(source, source_id)` keeping the latest epoch so recurring scans never repeat
+/// the same object in top-N lists).
 pub fn build_morning_digest(
     candidates: Vec<CandidatePacket>,
     min_surprise: f64,
     per_domain_limit: usize,
 ) -> DigestReport {
     let generated_at = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
+    let candidates = dedupe_latest_by_source(candidates);
     let total_candidates = candidates.len();
 
     let mut grouped: BTreeMap<String, Vec<CandidatePacket>> = BTreeMap::new();
@@ -195,5 +238,51 @@ mod tests {
         assert_eq!(report.sections.len(), 2);
         assert!(report.markdown.contains("ZTF26acibmps"));
         assert!(report.markdown.contains("Sar3033"));
+    }
+
+    #[test]
+    fn dedupes_recurring_scans_by_source_id_keeping_latest_epoch() {
+        let older_epoch = Epoch::from_mjd(61016.0);
+        let newer_epoch = Epoch::from_mjd(61016.012);
+        let mut old_neo = CandidatePacket::new(
+            "Sar3033",
+            "mpc_neocp",
+            DomainTag::TauridSwarm,
+            SignalModality::CatalogRow,
+            older_epoch,
+            AnomalyScore {
+                surprise: 0.93,
+                snr: 17.7,
+                detector: "mpc_neocp_taurid_sentinel".into(),
+                flags: vec![],
+            },
+            "Earlier position",
+        )
+        .with_coord(SkyCoord::new(49.59, 25.21).ok());
+        old_neo.created_at = Utc::now() - chrono::Duration::minutes(17);
+        old_neo.artifact_paths = vec!["/tmp/sar3033.png".into()];
+
+        let new_neo = CandidatePacket::new(
+            "Sar3033",
+            "mpc_neocp",
+            DomainTag::TauridSwarm,
+            SignalModality::CatalogRow,
+            newer_epoch,
+            AnomalyScore {
+                surprise: 0.932,
+                snr: 17.7,
+                detector: "mpc_neocp_taurid_sentinel".into(),
+                flags: vec![],
+            },
+            "Moved 4 arcmin",
+        )
+        .with_coord(SkyCoord::new(49.66, 25.24).ok());
+
+        let report = build_morning_digest(vec![old_neo, new_neo], 0.45, 5);
+        assert_eq!(report.total_candidates, 1);
+        assert_eq!(report.sections[0].count, 1);
+        let kept = &report.sections[0].top_candidates[0];
+        assert_eq!(kept.summary, "Moved 4 arcmin");
+        assert_eq!(kept.artifact_paths, vec!["/tmp/sar3033.png".to_string()]);
     }
 }

@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use astro_core::fits::read_fits_2d;
 use astro_core::{
-    build_morning_digest, export_candidates_jsonl, policy_to_cerebro_procedure, render_cutout_png,
-    render_triplet_png, render_waterfall_png, AuxResponse, CandidateFilter, CandidatePacket,
-    CandidateStore, DomainTag, Epoch, HonestDiagnostic, NextAction, SignalModality, SkyCoord,
-    Spectrogram, TimeSeries, TripletOptions,
+    build_morning_digest, dedupe_latest_by_source, export_candidates_jsonl,
+    policy_to_cerebro_procedure, render_cutout_png, render_triplet_png, render_waterfall_png,
+    AuxResponse, CandidateFilter, CandidatePacket, CandidateStore, DomainTag, Epoch,
+    HonestDiagnostic, NextAction, SignalModality, SkyCoord, Spectrogram, TimeSeries,
+    TripletOptions,
 };
 use astro_ingest::{
     assess_taurid_swarm, crossmatch_all, DesiCutoutFetcher, FinkTransientConnector,
@@ -200,14 +201,22 @@ async fn route(
 }
 
 fn tool_poll_candidates(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
+    let requested_limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
+    let dedupe = args["dedupe"].as_bool().unwrap_or(true);
     let filter = CandidateFilter {
-        limit: args["limit"].as_u64().map(|v| v as usize),
+        limit: Some(if dedupe { 500 } else { requested_limit }),
         min_surprise: args["min_surprise"].as_f64(),
         domain: args["domain"].as_str().map(|s| s.to_string()),
         source: args["source"].as_str().map(|s| s.to_string()),
     };
     let store = CandidateStore::open(ctx.db_path()).map_err(|e| (-32603, e.to_string()))?;
-    let candidates = store.poll(&filter).map_err(|e| (-32603, e.to_string()))?;
+    let raw = store.poll(&filter).map_err(|e| (-32603, e.to_string()))?;
+    let mut candidates = if dedupe {
+        dedupe_latest_by_source(raw)
+    } else {
+        raw
+    };
+    candidates.truncate(requested_limit);
 
     let mut next_actions = Vec::new();
     if let Some(first) = candidates.first() {
@@ -949,7 +958,7 @@ fn tool_morning_digest(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i3
     let store = CandidateStore::open(ctx.db_path()).map_err(|e| (-32603, e.to_string()))?;
     let cands = store
         .poll(&CandidateFilter {
-            limit: Some(100),
+            limit: Some(500),
             min_surprise: Some(min_surprise),
             domain: None,
             source: None,

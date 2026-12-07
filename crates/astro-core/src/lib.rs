@@ -14,7 +14,10 @@ pub mod triplet;
 
 pub use aux::{AuxResponse, AuxStatus, HonestDiagnostic, NextAction};
 pub use colony::{candidate_to_cerebro_memory, policy_to_cerebro_procedure, CerebroHandoffPayload};
-pub use digest::{build_morning_digest, export_candidates_jsonl, DigestReport, DigestSection};
+pub use digest::{
+    build_morning_digest, dedupe_latest_by_source, export_candidates_jsonl, DigestReport,
+    DigestSection,
+};
 pub use primitives::{AnomalyScore, CandidatePacket, DomainTag, Epoch, SkyCoord};
 pub use store::{CandidateFilter, CandidateStore};
 pub use tier::HardwareTier;
