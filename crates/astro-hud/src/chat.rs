@@ -48,10 +48,18 @@ pub struct ChatMessage {
     pub backend: Option<String>,
 }
 
+/// Pending ACP tool permission prompt awaiting one-click Allow/Deny in the HUD chat drawer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingPermission {
+    pub tool_name: String,
+    pub detail: String,
+}
+
 /// Commands dispatched from the GUI to the background chat worker.
 #[derive(Debug, Clone)]
 pub enum ChatCommand {
     SendPrompt { text: String, backend: ChatBackend },
+    ResolvePermission { allow: bool },
     CancelTurn,
     ResetSession,
     Shutdown,
@@ -108,6 +116,13 @@ pub fn parse_acp_notification_line(line: &str) -> AcpLineEvent {
                     .as_str()
                     .or_else(|| tc["rawInput"]["ServerName"].as_str())
                     .map(str::to_string);
+                let detail = tc["args"]["CommandLine"]
+                    .as_str()
+                    .or_else(|| tc["rawInput"]["CommandLine"].as_str())
+                    .or_else(|| tc["args"]["Path"].as_str())
+                    .or_else(|| tc["title"].as_str())
+                    .unwrap_or(&tool_name)
+                    .to_string();
                 let allow_option_id = val["params"]["options"]
                     .as_array()
                     .and_then(|opts| {
@@ -134,6 +149,7 @@ pub fn parse_acp_notification_line(line: &str) -> AcpLineEvent {
                 return AcpLineEvent::PermissionRequest {
                     id: raw_id.clone(),
                     tool_name,
+                    detail,
                     server_name,
                     allow_option_id,
                     reject_option_id,
@@ -183,6 +199,7 @@ pub enum AcpLineEvent {
     PermissionRequest {
         id: Value,
         tool_name: String,
+        detail: String,
         server_name: Option<String>,
         allow_option_id: String,
         reject_option_id: Option<String>,
@@ -276,8 +293,8 @@ impl LiveAcpSession {
                 "[System context for CASTOR onboard astronomer inside astro-hud on 127.0.0.1:{bridge_port}: \
                  You are assisting the user directly inside the ApexAstro-RS Mission HUD side panel. \
                  Keep answers concise, nerdy, and scannable (prefer crisp bullet lists or compact 2-3 column tables). \
-                 You can use the `apex-astro` MCP tools (including `astro_hud_control` on port {bridge_port} \
-                 to pin sky plates, switch tabs, or post HUD banners live).]\n\nUser: {prompt_text}"
+                 Prefer the `apex-astro`, `cerebro-cortex`, `prefrontal` MCP tools and `read_file` rather than shell `run_command` \
+                 unless explicitly asked. You can call `astro_hud_control` on port {bridge_port} to pin sky plates, switch tabs, or post HUD banners live.]\n\nUser: {prompt_text}"
             )
         } else {
             prompt_text.to_string()
@@ -336,6 +353,7 @@ impl LiveAcpSession {
                         AcpLineEvent::PermissionRequest {
                             id,
                             tool_name,
+                            detail,
                             server_name,
                             allow_option_id,
                             reject_option_id,
@@ -353,7 +371,52 @@ impl LiveAcpSession {
                                 || lower_name.contains("read")
                                 || lower_name.contains("search")
                                 || lower_name.contains("prefrontal");
-                            let resp = if safe {
+                            let allow_this = if safe {
+                                true
+                            } else {
+                                // Surface an interactive inline Allow/Deny card right in the HUD chat!
+                                {
+                                    let mut g = snapshot.lock().unwrap();
+                                    g.pending_permission = Some(PendingPermission {
+                                        tool_name: tool_name.clone(),
+                                        detail: detail.clone(),
+                                    });
+                                    g.chat_status =
+                                        Some(format!("Approval needed: {tool_name}"));
+                                }
+                                let decision = loop {
+                                    match chat_rx.recv().await {
+                                        Some(ChatCommand::ResolvePermission { allow }) => {
+                                            break Ok(allow);
+                                        }
+                                        Some(ChatCommand::CancelTurn) => {
+                                            break Err(TurnOutcome::Cancelled);
+                                        }
+                                        Some(ChatCommand::ResetSession) => {
+                                            break Err(TurnOutcome::ResetRequested);
+                                        }
+                                        Some(ChatCommand::Shutdown) | None => {
+                                            break Err(TurnOutcome::ShutdownRequested);
+                                        }
+                                        Some(ChatCommand::SendPrompt { .. }) => {}
+                                    }
+                                };
+                                {
+                                    let mut g = snapshot.lock().unwrap();
+                                    g.pending_permission = None;
+                                }
+                                match decision {
+                                    Ok(allow) => allow,
+                                    Err(outcome) => {
+                                        if matches!(outcome, TurnOutcome::Cancelled) {
+                                            self.cancel().await;
+                                        }
+                                        return Ok(outcome);
+                                    }
+                                }
+                            };
+
+                            let resp = if allow_this {
                                 {
                                     let mut g = snapshot.lock().unwrap();
                                     g.chat_status = Some(format!("Running {tool_name}..."));
@@ -369,6 +432,10 @@ impl LiveAcpSession {
                                     }
                                 })
                             } else if let Some(rej) = reject_option_id {
+                                {
+                                    let mut g = snapshot.lock().unwrap();
+                                    g.chat_status = Some(format!("Denied {tool_name}"));
+                                }
                                 json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
@@ -394,6 +461,17 @@ impl LiveAcpSession {
                             if let Some(err) = payload.get("error") {
                                 anyhow::bail!("agy acp error: {err}");
                             }
+                            let stop_reason = payload["result"]["stopReason"]
+                                .as_str()
+                                .unwrap_or("end_turn");
+                            let mut g = snapshot.lock().unwrap();
+                            if let Some(last) = g.chat_messages.last_mut() {
+                                if last.role == "assistant" && last.text.trim().is_empty() {
+                                    last.text = format!(
+                                        "*Turn ended (`{stop_reason}`) without text output — send a follow-up or click Allow on tool prompts.*"
+                                    );
+                                }
+                            }
                             break;
                         }
                         _ => {}
@@ -404,17 +482,21 @@ impl LiveAcpSession {
                         Some(ChatCommand::CancelTurn) => {
                             self.cancel().await;
                             let mut g = snapshot.lock().unwrap();
+                            g.pending_permission = None;
                             g.chat_status = Some("Cancelling turn...".into());
                             return Ok(TurnOutcome::Cancelled);
                         }
                         Some(ChatCommand::ResetSession) => {
+                            snapshot.lock().unwrap().pending_permission = None;
                             return Ok(TurnOutcome::ResetRequested);
                         }
                         Some(ChatCommand::Shutdown) | None => {
+                            snapshot.lock().unwrap().pending_permission = None;
                             return Ok(TurnOutcome::ShutdownRequested);
                         }
-                        Some(ChatCommand::SendPrompt { .. }) => {
-                            // Ignore overlapping sends while busy
+                        Some(ChatCommand::SendPrompt { .. })
+                        | Some(ChatCommand::ResolvePermission { .. }) => {
+                            // Ignore stray commands while busy
                         }
                     }
                 }
@@ -521,6 +603,9 @@ pub fn spawn_chat_worker(
                         s.terminate().await;
                     }
                     break;
+                }
+                ChatCommand::ResolvePermission { .. } => {
+                    snapshot.lock().unwrap().pending_permission = None;
                 }
                 ChatCommand::CancelTurn => {
                     if let Some(s) = acp_session.as_mut() {
@@ -768,6 +853,7 @@ mod tests {
             AcpLineEvent::PermissionRequest {
                 id: Value::String("1".into()),
                 tool_name: "MCP Tool astro_space_weather".into(),
+                detail: "MCP Tool astro_space_weather".into(),
                 server_name: Some("apex-astro".into()),
                 allow_option_id: "allow".into(),
                 reject_option_id: Some("deny".into()),

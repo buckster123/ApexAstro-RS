@@ -13,7 +13,7 @@ pub use app::{run_hud_native, AstroHudApp, HudLaunchConfig};
 pub use bridge::spawn_loopback_bridge;
 pub use chat::{
     detect_agy_binary, detect_gemini_api_key, spawn_chat_worker, ChatBackend, ChatCommand,
-    ChatMessage,
+    ChatMessage, PendingPermission,
 };
 pub use state::{
     BannerMessage, HelioUniforms, HudAction, HudControlCommand, HudPublicState, HudSnapshot,

@@ -893,12 +893,18 @@ impl AstroHudApp {
 
         ui.separator();
 
-        // Reserve space at bottom for status + input bar
-        let input_area_h = if snap.chat_status.is_some() {
-            82.0
+        // Reserve space at bottom for optional permission card + status + input bar
+        let perm_h = if snap.pending_permission.is_some() {
+            98.0
         } else {
-            58.0
+            0.0
         };
+        let input_area_h = perm_h
+            + if snap.chat_status.is_some() {
+                82.0
+            } else {
+                58.0
+            };
         let scroll_h = (ui.available_height() - input_area_h).max(160.0);
 
         ScrollArea::vertical()
@@ -979,6 +985,49 @@ impl AstroHudApp {
             });
 
         ui.separator();
+
+        // Interactive inline ACP tool-permission card (e.g. when CASTOR asks to run a shell command)
+        if let Some(perm) = &snap.pending_permission {
+            Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(46, 36, 16, 235))
+                .corner_radius(CornerRadius::same(7))
+                .stroke(Stroke::new(1.2_f32, Color32::from_rgb(255, 200, 75)))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("Permission requested: {}", perm.tool_name))
+                            .strong()
+                            .size(13.5)
+                            .color(Color32::from_rgb(255, 215, 100)),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&perm.detail)
+                                .monospace()
+                                .size(12.5)
+                                .color(Color32::from_rgb(235, 240, 248)),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(pill_button("Allow", true, Color32::from_rgb(65, 225, 185)))
+                            .clicked()
+                        {
+                            self.send_chat(ChatCommand::ResolvePermission { allow: true });
+                        }
+                        if ui
+                            .add(pill_button("Deny", true, Color32::from_rgb(215, 72, 86)))
+                            .clicked()
+                        {
+                            self.send_chat(ChatCommand::ResolvePermission { allow: false });
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
 
         if let Some(status) = &snap.chat_status {
             ui.label(
