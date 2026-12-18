@@ -13,8 +13,9 @@ use astro_core::{
 };
 use astro_ingest::{
     assess_taurid_swarm, crossmatch_all, fetch_archival_fits_batch, parse_lightcurve_csv,
-    ArchivalCutoutSurvey, AstroHttpClient, FinkTransientConnector, IngestSource, MastTessConnector,
-    MpcNeocpConnector, SpaceWeatherConnector, SpacecraftTelemetryConnector,
+    ArchivalCutoutSurvey, AstroHttpClient, FdsnSeismoConnector, FinkTransientConnector,
+    IngestSource, MastTessConnector, MpcNeocpConnector, SpaceWeatherConnector,
+    SpacecraftTelemetryConnector,
 };
 use astro_mcp::{serve_stdio, AstroMcpContext};
 use astro_sandbox::{
@@ -206,6 +207,30 @@ enum Commands {
         #[arg(long, default_value_t = 15.0)]
         bin_minutes: f64,
     },
+    /// Open Seismology & Infrasound Bolide Correlator (live FDSN events + pure-Rust miniSEED STA/LTA)
+    Seismo {
+        /// Query global earthquakes instead of Nordic/Fennoscandia bounding box
+        #[arg(long, default_value_t = false)]
+        global: bool,
+        /// Minimum event magnitude
+        #[arg(long, default_value_t = 2.5)]
+        min_mag: f64,
+        /// FDSN network code for live miniSEED waveform (default `IU`)
+        #[arg(long, default_value = "IU")]
+        net: String,
+        /// FDSN station code (default `KONO` — Kongsberg, Norway)
+        #[arg(long, default_value = "KONO")]
+        sta: String,
+        /// FDSN location code (default `00`)
+        #[arg(long, default_value = "00")]
+        loc: String,
+        /// FDSN channel code (default `BHZ`)
+        #[arg(long, default_value = "BHZ")]
+        cha: String,
+        /// Waveform duration in seconds (default 60)
+        #[arg(long, default_value_t = 60)]
+        duration_secs: u64,
+    },
 }
 
 #[tokio::main]
@@ -310,6 +335,28 @@ async fn main() -> Result<()> {
             sector,
             bin_minutes,
         } => cmd_hunt_tess(&data_dir, &tic, sector, bin_minutes, cli.json).await,
+        Commands::Seismo {
+            global,
+            min_mag,
+            net,
+            sta,
+            loc,
+            cha,
+            duration_secs,
+        } => {
+            cmd_seismo(
+                &data_dir,
+                !global,
+                min_mag,
+                &net,
+                &sta,
+                &loc,
+                &cha,
+                duration_secs,
+                cli.json,
+            )
+            .await
+        }
     }
 }
 
@@ -1549,6 +1596,111 @@ async fn cmd_hunt_tess(
                 d.peak_sigma,
                 d.num_points
             );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_seismo(
+    data_dir: &Path,
+    nordic_only: bool,
+    min_mag: f64,
+    net: &str,
+    sta: &str,
+    loc: &str,
+    cha: &str,
+    duration_secs: u64,
+    as_json: bool,
+) -> Result<()> {
+    let client = AstroHttpClient::new(25)?;
+    let connector = FdsnSeismoConnector::new(client);
+    let ((events, mut feeds_ok, mut diags), wf_res) = tokio::join!(
+        connector.fetch_events(nordic_only, min_mag, 5),
+        connector.fetch_and_score_waveform(net, sta, loc, cha, None, duration_secs),
+    );
+    let waveform = match wf_res {
+        Ok(w) => {
+            feeds_ok.push(format!("FDSN_MINISEED_{}.{}", w.network, w.station));
+            let store = CandidateStore::open(data_dir.join("candidates.db"))?;
+            store.upsert(&FdsnSeismoConnector::waveform_to_candidate(&w))?;
+            Some(w)
+        }
+        Err(d) => {
+            diags.push(d);
+            None
+        }
+    };
+
+    if as_json {
+        let env = AuxResponse::ok(
+            format!(
+                "FDSN Seismo: {} event(s), {} feeds ok",
+                events.len(),
+                feeds_ok.len()
+            ),
+            json!({
+                "region": if nordic_only { "Nordic/Fennoscandia" } else { "Global" },
+                "events": events,
+                "waveform": waveform,
+                "feeds_succeeded": feeds_ok,
+                "diagnostics": diags,
+            }),
+            Vec::new(),
+        );
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!(
+            "FDSN Seismology & Bolide Correlator ({}, {} recent event(s)):",
+            if nordic_only {
+                "Nordic/Fennoscandia"
+            } else {
+                "Global"
+            },
+            events.len()
+        );
+        for e in &events {
+            println!(
+                "  [{:>6}] {} | M={} ({}) | {} ({:.2}°, {:.2}°, {})",
+                e.catalog,
+                e.time_utc,
+                e.magnitude
+                    .map(|m| format!("{m:.2}"))
+                    .unwrap_or_else(|| "?".into()),
+                e.event_type,
+                e.location_name,
+                e.latitude_deg,
+                e.longitude_deg,
+                e.depth_km
+                    .map(|d| format!("{d:.1}km"))
+                    .unwrap_or_else(|| "?km".into())
+            );
+        }
+        if let Some(w) = &waveform {
+            println!(
+                "  Live Waveform {}.{}.{}.{} (enc={}, {} recs, {} samples @ {:.0}Hz, start={}):",
+                w.network,
+                w.station,
+                w.location,
+                w.channel,
+                w.encoding,
+                w.n_records,
+                w.n_samples,
+                w.sample_rate_hz,
+                w.start_utc
+            );
+            println!(
+                "    peak={:.2}σ @ +{:.1}s | max STA/LTA={:.2} | shockwave={} | surprise={:.3} {:?}",
+                w.peak_sigma,
+                w.peak_offset_secs,
+                w.max_sta_lta_ratio,
+                w.shockwave_detected,
+                w.surprise,
+                w.flags
+            );
+        }
+        for d in &diags {
+            println!("  [diag {}] {}", d.upstream, d.root_cause);
         }
     }
     Ok(())

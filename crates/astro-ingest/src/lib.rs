@@ -7,6 +7,7 @@ pub mod dsn;
 pub mod fink;
 pub mod mpc;
 pub mod panstarrs;
+pub mod seismo;
 pub mod space_weather;
 pub mod tess;
 
@@ -25,6 +26,10 @@ pub use fink::{FinkObjectMeta, FinkTransientConnector, FinkTripletCutout};
 pub use mpc::{assess_taurid_swarm, MpcNeoEntry, MpcNeocpConnector, TauridAssessment};
 pub use panstarrs::{
     fetch_archival_fits_batch, ArchivalCutoutSurvey, FetchedArchivalCutout, PanStarrsCutoutFetcher,
+};
+pub use seismo::{
+    acoustic_bolide_arrival_window_secs, score_miniseed_shockwave, FdsnEvent, FdsnSeismoConnector,
+    SeismoReport, WaveformShockwaveSummary,
 };
 pub use space_weather::{
     assess_space_weather, resolve_nordic_station, GroundMagnetometerSummary, PlanetaryKpSample,

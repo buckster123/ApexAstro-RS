@@ -12,8 +12,8 @@ use astro_core::{
 };
 use astro_ingest::{
     assess_taurid_swarm, crossmatch_all, fetch_archival_fits_batch, ArchivalCutoutSurvey,
-    FinkTransientConnector, MastTessConnector, MpcNeocpConnector, NoveltyVerdict,
-    SpaceWeatherConnector, SpacecraftTelemetryConnector,
+    FdsnSeismoConnector, FinkTransientConnector, MastTessConnector, MpcNeocpConnector,
+    NoveltyVerdict, SeismoReport, SpaceWeatherConnector, SpacecraftTelemetryConnector,
 };
 use astro_sandbox::{
     render_tess_pld_single_transit_script, run_python_script, SandboxConfig, TessPldRequest,
@@ -207,6 +207,7 @@ async fn route(
         "astro_hunt_tess_lightcurve" => tool_hunt_tess_lightcurve(args, &ctx)
             .await
             .map(ToolReply::json),
+        "astro_correlate_seismo" => tool_correlate_seismo(args, &ctx).await.map(ToolReply::json),
         other => Err((-32601, format!("unknown tool: {other}"))),
     }
 }
@@ -1515,6 +1516,158 @@ async fn tool_hunt_tess_lightcurve(
     Ok(serde_json::to_value(env).unwrap_or_default())
 }
 
+async fn tool_correlate_seismo(
+    args: &Value,
+    ctx: &AstroMcpContext,
+) -> Result<Value, (i32, String)> {
+    let include_events = args["include_events"].as_bool().unwrap_or(true);
+    let include_waveform = args["include_waveform"].as_bool().unwrap_or(true);
+    let nordic_only = args["nordic_only"].as_bool().unwrap_or(true);
+    let min_mag = args["min_magnitude"].as_f64().unwrap_or(2.5);
+    let event_limit = args["event_limit"].as_u64().unwrap_or(5).clamp(1, 25) as usize;
+    let network = args["network"].as_str().unwrap_or("IU");
+    let station = args["station"].as_str().unwrap_or("KONO");
+    let location = args["location"].as_str().unwrap_or("00");
+    let channel = args["channel"].as_str().unwrap_or("BHZ");
+    let start_utc = args["start_utc"].as_str();
+    let duration_secs = args["duration_secs"].as_u64().unwrap_or(60).clamp(15, 300);
+    let persist = args["persist"].as_bool().unwrap_or(true);
+
+    if !include_events && !include_waveform {
+        return Err((
+            -32602,
+            "at least one of include_events or include_waveform must be true".into(),
+        ));
+    }
+
+    let connector = FdsnSeismoConnector::new(ctx.http.clone());
+    let mut events = Vec::new();
+    let mut feeds_succeeded = Vec::new();
+    let mut diagnostics = Vec::new();
+
+    let ev_fut = async {
+        if include_events {
+            Some(
+                connector
+                    .fetch_events(nordic_only, min_mag, event_limit)
+                    .await,
+            )
+        } else {
+            None
+        }
+    };
+    let wf_fut = async {
+        if include_waveform {
+            Some(
+                connector
+                    .fetch_and_score_waveform(
+                        network,
+                        station,
+                        location,
+                        channel,
+                        start_utc,
+                        duration_secs,
+                    )
+                    .await,
+            )
+        } else {
+            None
+        }
+    };
+
+    let (ev_out, wf_out) = tokio::join!(ev_fut, wf_fut);
+    if let Some((evs, ok_feeds, diags)) = ev_out {
+        events = evs;
+        feeds_succeeded.extend(ok_feeds);
+        diagnostics.extend(diags);
+    }
+    let waveform = match wf_out {
+        Some(Ok(w)) => {
+            feeds_succeeded.push(format!("FDSN_MINISEED_{}.{}", w.network, w.station));
+            Some(w)
+        }
+        Some(Err(d)) => {
+            diagnostics.push(d);
+            None
+        }
+        None => None,
+    };
+
+    if feeds_succeeded.is_empty() {
+        let first = diagnostics.first().cloned().unwrap_or(HonestDiagnostic {
+            upstream: "fdsn_seismo".into(),
+            http_status: None,
+            root_cause: "all FDSN seismology endpoints unreachable".into(),
+            retry_after_secs: Some(30),
+            fallback_hint: None,
+        });
+        let env = AuxResponse::blocked(
+            "FDSN seismology query blocked: all endpoints unreachable",
+            json!({ "station": format!("{network}.{station}.{location}.{channel}") }),
+            first,
+            Vec::new(),
+        );
+        return Ok(serde_json::to_value(env).unwrap_or_default());
+    }
+
+    if persist {
+        if let Some(w) = &waveform {
+            let pkt = FdsnSeismoConnector::waveform_to_candidate(w);
+            let store = CandidateStore::open(ctx.db_path()).map_err(|e| (-32603, e.to_string()))?;
+            store.upsert(&pkt).map_err(|e| (-32603, e.to_string()))?;
+        }
+    }
+
+    let report = SeismoReport {
+        generated_at_utc: chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
+        region: if nordic_only {
+            "Nordic/Fennoscandia".into()
+        } else {
+            "Global".into()
+        },
+        events,
+        waveform,
+        feeds_succeeded,
+        diagnostics: Vec::new(),
+    };
+
+    let wf_note = report
+        .waveform
+        .as_ref()
+        .map(|w| {
+            format!(
+                "{}.{}.{} ({} samples @ {:.0}Hz, peak={:.1}σ, STA/LTA={:.2}, shockwave={})",
+                w.network,
+                w.station,
+                w.channel,
+                w.n_samples,
+                w.sample_rate_hz,
+                w.peak_sigma,
+                w.max_sta_lta_ratio,
+                w.shockwave_detected
+            )
+        })
+        .unwrap_or_else(|| "no waveform".into());
+    let summary = format!(
+        "FDSN Seismo ({}): {} event(s) | {}",
+        report.region,
+        report.events.len(),
+        wf_note
+    );
+
+    let next_actions = vec![NextAction::new(
+        "astro_poll_candidates",
+        json!({ "domain": "terrestrial_sensor", "limit": 10 }),
+        "Review persisted FDSN seismic/infrasound waveform candidates.",
+    )];
+    let env = if diagnostics.is_empty() {
+        AuxResponse::ok(summary, report, next_actions)
+    } else {
+        AuxResponse::partial(summary, report, diagnostics, next_actions)
+    };
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1531,7 +1684,7 @@ mod tests {
         assert!(ping["result"].is_object());
 
         let list = tools_list(&json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}));
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 15);
 
         let dir = tempdir().unwrap();
         let ctx = Arc::new(AstroMcpContext::with_data_dir(dir.path().to_path_buf()).unwrap());
