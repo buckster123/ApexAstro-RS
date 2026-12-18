@@ -74,7 +74,7 @@ pub fn all_tool_schemas() -> Vec<Value> {
                     },
                     "template_args": {
                         "type": "object",
-                        "description": "Arguments for the chosen template (for tess_pld_single_transit: { target, sector?, dip_sigma?, min_points?, pld_components? })"
+                        "description": "Arguments for the chosen template (for tess_pld_single_transit: { target, sector?, dip_sigma?, min_points?, pld_components?, bin_minutes?, merge_gap_days? })"
                     },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120, "default": 30 }
                 }

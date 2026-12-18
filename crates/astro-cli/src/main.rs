@@ -144,6 +144,9 @@ enum Commands {
         /// Minimum negative dip significance in robust MAD sigma
         #[arg(long, default_value_t = 4.5)]
         dip_sigma: f64,
+        /// Time binning in minutes before MAD dip search (set 0 for raw cadence)
+        #[arg(long, default_value_t = 15.0)]
+        bin_minutes: f64,
         /// Execute immediately inside `astro-sandbox` instead of printing the script
         #[arg(long, default_value_t = false)]
         run: bool,
@@ -239,8 +242,20 @@ async fn main() -> Result<()> {
             target,
             sector,
             dip_sigma,
+            bin_minutes,
             run,
-        } => cmd_pld_template(&data_dir, &target, sector, dip_sigma, run, cli.json).await,
+        } => {
+            cmd_pld_template(
+                &data_dir,
+                &target,
+                sector,
+                dip_sigma,
+                bin_minutes,
+                run,
+                cli.json,
+            )
+            .await
+        }
         Commands::Digest {
             min_surprise,
             per_domain,
@@ -973,6 +988,7 @@ async fn cmd_pld_template(
     target: &str,
     sector: Option<u32>,
     dip_sigma: f64,
+    bin_minutes: f64,
     run: bool,
     as_json: bool,
 ) -> Result<()> {
@@ -982,6 +998,12 @@ async fn cmd_pld_template(
         dip_sigma,
         min_points: 3,
         pld_components: 5,
+        bin_minutes: if bin_minutes > 0.0 {
+            Some(bin_minutes)
+        } else {
+            None
+        },
+        merge_gap_days: 0.06,
     };
     let script = render_tess_pld_single_transit_script(&req)?;
     if !run {
