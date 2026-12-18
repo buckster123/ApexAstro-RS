@@ -12,7 +12,8 @@ use astro_core::{
 };
 use astro_ingest::{
     assess_taurid_swarm, crossmatch_all, fetch_archival_fits_batch, ArchivalCutoutSurvey,
-    FinkTransientConnector, MpcNeocpConnector, NoveltyVerdict,
+    FinkTransientConnector, MpcNeocpConnector, NoveltyVerdict, SpaceWeatherConnector,
+    SpacecraftTelemetryConnector,
 };
 use astro_sandbox::{
     render_tess_pld_single_transit_script, run_python_script, SandboxConfig, TessPldRequest,
@@ -199,6 +200,10 @@ async fn route(
         "astro_mine_cutouts" => tool_mine_cutouts(args, &ctx).await.map(ToolReply::json),
         "astro_morning_digest" => tool_morning_digest(args, &ctx).map(ToolReply::json),
         "astro_inspect_waterfall" => tool_inspect_waterfall(args, &ctx),
+        "astro_space_weather" => tool_space_weather(args, &ctx).await.map(ToolReply::json),
+        "astro_spacecraft_telemetry" => tool_spacecraft_telemetry(args, &ctx)
+            .await
+            .map(ToolReply::json),
         other => Err((-32601, format!("unknown tool: {other}"))),
     }
 }
@@ -1223,6 +1228,173 @@ fn tool_inspect_waterfall(args: &Value, ctx: &AstroMcpContext) -> Result<ToolRep
     ))
 }
 
+async fn tool_space_weather(args: &Value, ctx: &AstroMcpContext) -> Result<Value, (i32, String)> {
+    let station = args["station"].as_str().unwrap_or("ABK");
+    let persist = args["persist"].as_bool().unwrap_or(true);
+
+    let connector = SpaceWeatherConnector::new(ctx.http.clone());
+    let mut report = connector
+        .fetch_nowcast(station)
+        .await
+        .map_err(|e| (-32602, e.to_string()))?;
+
+    if report.feeds_succeeded.is_empty() {
+        let first = report
+            .diagnostics
+            .first()
+            .cloned()
+            .unwrap_or(HonestDiagnostic {
+                upstream: "space_weather".into(),
+                http_status: None,
+                root_cause: "all Space Weather & INTERMAGNET feeds unreachable".into(),
+                retry_after_secs: Some(30),
+                fallback_hint: None,
+            });
+        let env = AuxResponse::blocked(
+            "Space Weather nowcast blocked: all upstream feeds unreachable",
+            json!({ "station": station }),
+            first,
+            Vec::new(),
+        );
+        return Ok(serde_json::to_value(env).unwrap_or_default());
+    }
+
+    if persist {
+        let pkt = SpaceWeatherConnector::to_candidate_packet(&report);
+        let store = CandidateStore::open(ctx.db_path()).map_err(|e| (-32603, e.to_string()))?;
+        store.upsert(&pkt).map_err(|e| (-32603, e.to_string()))?;
+    }
+
+    let bz_txt = report
+        .latest_mag
+        .as_ref()
+        .map(|m| format!("Bz={:+.1}nT", m.bz_gsm_nt))
+        .unwrap_or_else(|| "Bz=n/a".into());
+    let v_txt = report
+        .latest_plasma
+        .as_ref()
+        .map(|p| format!("V={:.0}km/s", p.speed_kms))
+        .unwrap_or_else(|| "V=n/a".into());
+    let mag_txt = report
+        .magnetometer
+        .as_ref()
+        .map(|m| {
+            format!(
+                "{}: max|dB/dt|={:.1}nT/min (ΔH={:+.0}nT)",
+                m.station, m.max_abs_db_dt_60m_nt_min, m.delta_h_nt
+            )
+        })
+        .unwrap_or_else(|| "ground_mag=n/a".into());
+
+    let summary = format!(
+        "Space Weather [{}]: {} · {} · {} ({} feeds ok, kiosk_alert={})",
+        report.alert_level.as_str(),
+        bz_txt,
+        v_txt,
+        mag_txt,
+        report.feeds_succeeded.len(),
+        report.kiosk_alert_recommended
+    );
+
+    let diags = std::mem::take(&mut report.diagnostics);
+    let next_actions = vec![NextAction::new(
+        "astro_morning_digest",
+        json!({ "min_surprise": 0.35, "save": true }),
+        "Refresh Morning Discovery Digest with latest space weather nowcast.",
+    )];
+    let env = if diags.is_empty() {
+        AuxResponse::ok(summary, report, next_actions)
+    } else {
+        AuxResponse::partial(summary, report, diags, next_actions)
+    };
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
+async fn tool_spacecraft_telemetry(
+    args: &Value,
+    ctx: &AstroMcpContext,
+) -> Result<Value, (i32, String)> {
+    let include_dsn = args["include_dsn"].as_bool().unwrap_or(true);
+    let include_satnogs = args["include_satnogs"].as_bool().unwrap_or(true);
+    let norad_id = args["norad_id"].as_u64();
+    let satnogs_limit = args["satnogs_limit"].as_u64().unwrap_or(5).clamp(1, 25) as usize;
+    let persist = args["persist"].as_bool().unwrap_or(true);
+
+    if !include_dsn && !include_satnogs {
+        return Err((
+            -32602,
+            "at least one of include_dsn or include_satnogs must be true".into(),
+        ));
+    }
+
+    let connector = SpacecraftTelemetryConnector::new(ctx.http.clone());
+    let mut report = connector
+        .fetch_report(include_dsn, include_satnogs, norad_id, satnogs_limit)
+        .await;
+
+    if report.feeds_succeeded.is_empty() {
+        let first = report
+            .diagnostics
+            .first()
+            .cloned()
+            .unwrap_or(HonestDiagnostic {
+                upstream: "spacecraft_telemetry".into(),
+                http_status: None,
+                root_cause: "NASA DSN and SatNOGS feeds unreachable".into(),
+                retry_after_secs: Some(30),
+                fallback_hint: None,
+            });
+        let env = AuxResponse::blocked(
+            "Spacecraft telemetry blocked: all requested feeds unreachable",
+            json!({ "include_dsn": include_dsn, "include_satnogs": include_satnogs }),
+            first,
+            Vec::new(),
+        );
+        return Ok(serde_json::to_value(env).unwrap_or_default());
+    }
+
+    let mut persisted_count = 0usize;
+    if persist {
+        let pkts = SpacecraftTelemetryConnector::to_candidate_packets(&report);
+        let store = CandidateStore::open(ctx.db_path()).map_err(|e| (-32603, e.to_string()))?;
+        for pkt in &pkts {
+            store.upsert(pkt).map_err(|e| (-32603, e.to_string()))?;
+            persisted_count += 1;
+        }
+    }
+
+    let dsn_links = report
+        .dsn
+        .as_ref()
+        .map(|d| d.active_links.len())
+        .unwrap_or(0);
+    let sat_count = report.satnogs.len();
+    let summary = format!(
+        "Spacecraft telemetry: {} active NASA DSN link(s), {} SatNOGS obs ({} persisted)",
+        dsn_links, sat_count, persisted_count
+    );
+
+    let diags = std::mem::take(&mut report.diagnostics);
+    let data = json!({
+        "generated_at_utc": report.generated_at_utc,
+        "feeds_succeeded": report.feeds_succeeded,
+        "persisted_count": persisted_count,
+        "dsn": report.dsn,
+        "satnogs": report.satnogs,
+    });
+    let next_actions = vec![NextAction::new(
+        "astro_poll_candidates",
+        json!({ "domain": "spacecraft_telemetry", "limit": 10 }),
+        "Review persisted DSN / SatNOGS telemetry candidates in local queue.",
+    )];
+    let env = if diags.is_empty() {
+        AuxResponse::ok(summary, data, next_actions)
+    } else {
+        AuxResponse::partial(summary, data, diags, next_actions)
+    };
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1239,7 +1411,7 @@ mod tests {
         assert!(ping["result"].is_object());
 
         let list = tools_list(&json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}));
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 13);
 
         let dir = tempdir().unwrap();
         let ctx = Arc::new(AstroMcpContext::with_data_dir(dir.path().to_path_buf()).unwrap());

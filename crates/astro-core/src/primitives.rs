@@ -132,6 +132,8 @@ pub enum DomainTag {
     NearEarthObject,
     TauridSwarm,
     RadioWaterfall,
+    SpaceWeather,
+    SpacecraftTelemetry,
     TerrestrialSensor,
     Custom(String),
 }
@@ -145,6 +147,8 @@ impl DomainTag {
             Self::NearEarthObject => "near_earth_object",
             Self::TauridSwarm => "taurid_swarm",
             Self::RadioWaterfall => "radio_waterfall",
+            Self::SpaceWeather => "space_weather",
+            Self::SpacecraftTelemetry => "spacecraft_telemetry",
             Self::TerrestrialSensor => "terrestrial_sensor",
             Self::Custom(s) => s.as_str(),
         }
@@ -158,6 +162,8 @@ impl DomainTag {
             "near_earth_object" => Self::NearEarthObject,
             "taurid_swarm" => Self::TauridSwarm,
             "radio_waterfall" => Self::RadioWaterfall,
+            "space_weather" => Self::SpaceWeather,
+            "spacecraft_telemetry" => Self::SpacecraftTelemetry,
             "terrestrial_sensor" => Self::TerrestrialSensor,
             other => Self::Custom(other.to_string()),
         }

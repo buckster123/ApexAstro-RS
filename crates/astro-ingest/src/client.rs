@@ -30,6 +30,10 @@ pub const DEFAULT_ALLOWED_HOSTS: &[&str] = &[
     "ssd-api.jpl.nasa.gov",
     "ned.ipac.caltech.edu",
     "ps1images.stsci.edu",
+    "services.swpc.noaa.gov",
+    "imag-data.bgs.ac.uk",
+    "eyes.nasa.gov",
+    "network.satnogs.org",
 ];
 
 /// Outbound HTTP client enforcing HTTPS-only + host allowlist + honest diagnostics.

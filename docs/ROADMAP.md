@@ -49,3 +49,13 @@ Tracking our progress from initial scaffold to autonomous, self-evolving cosmic 
 - [x] **Domain-Agnostic `Spectrogram` & Radio/SDR Waterfall Scorer (`astro-triage::waterfall`, `astro_inspect_waterfall`, `apex-astro waterfall-demo`):** Proves `ObservationTensor` beyond optical astronomy with per-channel RFI carrier rejection, meteor-scatter/FRB burst detection, and plasma PNG waterfall rendering.
 - [x] **Automated Nightly Operations (`deploy/` & `install.sh`):** Added hardened `deploy/apex-astro-digest.{service,timer}` and `--onnx` / `--with-python` / `--apexos-dir` flags in `install.sh`.
 - [ ] **Next (Colony Field Dogfooding):** Wire `Callosum-RS` + live `ApexOS-RS` node dogfooding over the colony mesh so a resident ApexOS node drives `astro-mcp` autonomously and files real field reports.
+
+---
+
+## Phase 5 — Multi-Domain Heliosphere, Deep-Space & Terrestrial Expansion 🚧 In Progress
+- [x] **Module C — Space Weather & Fennoscandian Magnetometer Nowcaster (`astro_space_weather`, `apex-astro space-weather`):** Live NOAA SWPC 1-min L1 solar wind (`rtsw_mag_1m.json`, `rtsw_wind_1m.json`), planetary Kp, and Nordic BGS INTERMAGNET ground magnetometers (`ABK`, `SOD`, `NUR`, `LER`) scoring southward IMF `Bz` and real-time local `|dB/dt|` substorm onsets with kiosk alert recommendations.
+- [x] **Module D — NASA Deep Space Network (DSN Now) & SatNOGS Telemetry Monitor (`astro_spacecraft_telemetry`, `apex-astro dsn`):** Live `eyes.nasa.gov/dsn/data/dsn.xml` dish-lock telemetry across Goldstone/Madrid/Canberra plus SatNOGS open ground-station observations with weak-carrier / failed-pass anomaly flagging.
+- [ ] **Module B — Pure-Rust NASA MAST TESS `PDCSAP_FLUX` Light-Curve Hunter & CVZ Sweep**
+- [ ] **Module E — Open Seismology & Infrasound Bolide Correlator (FDSN miniSEED)**
+- [ ] **Module A — Live VHF Meteor Scatter Radar (`--features sdr`, awaits RTL-SDR hardware)**
+- [ ] **Module F — Colony Mesh Parallax & Nightly Detector Federation (awaits multi-node deployment)**

@@ -190,5 +190,35 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "astro_space_weather",
+            "description": "Live Space Weather & Fennoscandian Magnetometer Nowcaster (Phase 5C): queries NOAA SWPC 1-min L1 solar wind (Bz, speed, density), planetary Kp, and Nordic INTERMAGNET ground magnetometers (ABK Abisko, SOD Sodankylä, NUR Nurmijärvi, LER Lerwick) to detect southward IMF turnings and local dB/dt substorm onsets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "station": {
+                        "type": "string",
+                        "enum": ["ABK", "SOD", "NUR", "LER"],
+                        "default": "ABK",
+                        "description": "Nordic INTERMAGNET station code (ABK=Abisko 68.4°N, SOD=Sodankylä 67.4°N, NUR=Nurmijärvi 60.5°N, LER=Lerwick 60.1°N)"
+                    },
+                    "persist": { "type": "boolean", "default": true, "description": "Persist nowcast into local SQLite triage queue" }
+                }
+            }
+        }),
+        json!({
+            "name": "astro_spacecraft_telemetry",
+            "description": "Live NASA Deep Space Network (DSN Now) & SatNOGS Ground-Station Telemetry Monitor (Phase 5D): tracks active Goldstone/Madrid/Canberra dish locks (band, data rate, received power, RTLT) and recent SatNOGS satellite passes with anomaly flagging.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_dsn": { "type": "boolean", "default": true },
+                    "include_satnogs": { "type": "boolean", "default": true },
+                    "norad_id": { "type": "integer", "description": "Optional NORAD catalog ID filter for SatNOGS observations" },
+                    "satnogs_limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 5 },
+                    "persist": { "type": "boolean", "default": true, "description": "Persist notable DSN links and flagged SatNOGS passes into SQLite" }
+                }
+            }
+        }),
     ]
 }
