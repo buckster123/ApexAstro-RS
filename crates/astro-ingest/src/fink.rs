@@ -6,10 +6,25 @@ use astro_core::{
     SkyCoord,
 };
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::client::AstroHttpClient;
 use crate::IngestSource;
+
+/// Lightweight multi-epoch alert metadata fetched from Fink `/api/v1/objects`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FinkObjectMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coord: Option<SkyCoord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_jd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_magpsf: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earliest_magpsf: Option<f64>,
+    pub n_epochs: usize,
+}
 
 /// Live Science / Template (Reference) / Difference 2D cutouts fetched from Fink `/api/v1/cutouts`.
 #[derive(Debug, Clone)]
@@ -18,6 +33,7 @@ pub struct FinkTripletCutout {
     pub science: Image2D,
     pub reference: Image2D,
     pub difference: Image2D,
+    pub meta: Option<FinkObjectMeta>,
 }
 
 /// Connector for the public Fink broker REST API (`https://api.fink-portal.org/api/v1/latests`).
@@ -248,21 +264,90 @@ impl FinkTransientConnector {
         })
     }
 
-    /// Fetch live Science, Template (Reference), and Difference 2D cutouts in parallel for a ZTF objectId.
+    /// Parse slim Fink `/api/v1/objects` JSON rows into `FinkObjectMeta` (offline unit-testable).
+    pub fn parse_object_metadata(raw_json: &str) -> Result<FinkObjectMeta> {
+        let rows: Vec<Value> = serde_json::from_str(raw_json)?;
+        anyhow::ensure!(!rows.is_empty(), "Fink objects response was empty");
+        let latest = &rows[0];
+        let earliest = rows.last().unwrap_or(latest);
+        let coord = match (
+            latest["i:ra"].as_f64().or_else(|| latest["ra"].as_f64()),
+            latest["i:dec"].as_f64().or_else(|| latest["dec"].as_f64()),
+        ) {
+            (Some(ra), Some(dec)) => SkyCoord::new(ra, dec).ok(),
+            _ => None,
+        };
+        Ok(FinkObjectMeta {
+            coord,
+            latest_jd: latest["i:jd"].as_f64().or_else(|| latest["jd"].as_f64()),
+            latest_magpsf: latest["i:magpsf"]
+                .as_f64()
+                .or_else(|| latest["magpsf"].as_f64()),
+            earliest_magpsf: earliest["i:magpsf"]
+                .as_f64()
+                .or_else(|| earliest["magpsf"].as_f64()),
+            n_epochs: rows.len(),
+        })
+    }
+
+    /// Fetch slim coordinates and photometry history from Fink `/api/v1/objects`.
+    pub async fn fetch_object_metadata(
+        &self,
+        object_id: &str,
+    ) -> Result<FinkObjectMeta, HonestDiagnostic> {
+        let body = json!({
+            "objectId": object_id,
+            "columns": "i:objectId,i:ra,i:dec,i:jd,i:magpsf,i:sigmapsf",
+            "output-format": "json",
+        });
+        let text = match self
+            .client
+            .post_json_text(
+                "fink_ztf_objects",
+                "https://api.ztf.fink-portal.org/api/v1/objects",
+                &body,
+                "Trying fallback api.fink-portal.org objects endpoint.",
+            )
+            .await
+        {
+            Ok(t) => t,
+            Err(_) => {
+                self.client
+                    .post_json_text(
+                        "fink_portal_objects",
+                        "https://api.fink-portal.org/api/v1/objects",
+                        &body,
+                        "Verify the ZTF objectId exists in Fink.",
+                    )
+                    .await?
+            }
+        };
+        Self::parse_object_metadata(&text).map_err(|e| HonestDiagnostic {
+            upstream: "fink_ztf_objects".to_string(),
+            http_status: Some(200),
+            root_cause: format!("failed parsing Fink object metadata for '{object_id}': {e}"),
+            retry_after_secs: None,
+            fallback_hint: None,
+        })
+    }
+
+    /// Fetch live Science, Template (Reference), Difference cutouts and slim alert metadata in parallel.
     pub async fn fetch_triplet_cutout(
         &self,
         object_id: &str,
     ) -> Result<FinkTripletCutout, HonestDiagnostic> {
-        let (sci, tpl, diff) = tokio::join!(
+        let (sci, tpl, diff, meta) = tokio::join!(
             self.fetch_single_stamp(object_id, "Science", "b:cutoutScience_stampData"),
             self.fetch_single_stamp(object_id, "Template", "b:cutoutTemplate_stampData"),
             self.fetch_single_stamp(object_id, "Difference", "b:cutoutDifference_stampData"),
+            self.fetch_object_metadata(object_id),
         );
         Ok(FinkTripletCutout {
             object_id: object_id.to_string(),
             science: sci?,
             reference: tpl?,
             difference: diff?,
+            meta: meta.ok(),
         })
     }
 }
@@ -270,6 +355,21 @@ impl FinkTransientConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_fink_object_metadata_fixture() {
+        let fixture = r#"[
+            {"i:objectId":"ZTF26aclervq","i:ra":177.8760678,"i:dec":22.0098803,"i:jd":2461392.052,"i:magpsf":18.19,"i:sigmapsf":0.08},
+            {"i:objectId":"ZTF26aclervq","i:ra":177.8760497,"i:dec":22.0098468,"i:jd":2461390.050,"i:magpsf":18.91,"i:sigmapsf":0.08}
+        ]"#;
+        let meta = FinkTransientConnector::parse_object_metadata(fixture).unwrap();
+        assert_eq!(meta.n_epochs, 2);
+        assert!((meta.latest_magpsf.unwrap() - 18.19).abs() < 1e-6);
+        assert!((meta.earliest_magpsf.unwrap() - 18.91).abs() < 1e-6);
+        let c = meta.coord.unwrap();
+        assert!((c.ra_deg - 177.8760678).abs() < 1e-5);
+        assert!((c.dec_deg - 22.0098803).abs() < 1e-5);
+    }
 
     #[test]
     fn parses_fink_alert_fixture() {

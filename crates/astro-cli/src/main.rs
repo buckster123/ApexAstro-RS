@@ -12,14 +12,19 @@ use astro_core::{
     Spectrogram, TimeSeries, TripletOptions,
 };
 use astro_ingest::{
-    assess_taurid_swarm, crossmatch_all, parse_lightcurve_csv, AstroHttpClient, DesiCutoutFetcher,
-    FinkTransientConnector, IngestSource, MastTessConnector, MpcNeocpConnector,
+    assess_taurid_swarm, crossmatch_all, fetch_archival_fits_batch, parse_lightcurve_csv,
+    ArchivalCutoutSurvey, AstroHttpClient, FinkTransientConnector, IngestSource, MastTessConnector,
+    MpcNeocpConnector,
 };
 use astro_mcp::{serve_stdio, AstroMcpContext};
-use astro_sandbox::{probe_sandbox, SandboxConfig};
+use astro_sandbox::{
+    probe_sandbox, render_tess_pld_single_transit_script, run_python_script, SandboxConfig,
+    TessPldRequest,
+};
 use astro_triage::{
-    evaluate_policy, resolve_cutout_embedder, score_cutout_pair, score_timeseries, score_waterfall,
-    CutoutAnomalyMiner, CutoutSample, OnnxModelConfig, TriagePolicy,
+    evaluate_policy, resolve_cutout_embedder, score_cutout_pair, score_difference_cutout,
+    score_timeseries, score_waterfall, CutoutAnomalyMiner, CutoutSample, OnnxModelConfig,
+    TriagePolicy,
 };
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -68,11 +73,11 @@ enum Commands {
         #[arg(long)]
         domain: Option<String>,
     },
-    /// Parallel cone-search across SIMBAD and VizieR Gaia DR3
+    /// Parallel cone-search across SIMBAD, Gaia DR3, and NED Extragalactic TAP (with redshift z)
     Crossmatch {
         #[arg(long)]
         ra: f64,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         dec: f64,
         #[arg(long, default_value_t = 10.0)]
         radius_arcsec: f64,
@@ -101,7 +106,7 @@ enum Commands {
     Tic {
         #[arg(long)]
         ra: f64,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         dec: f64,
         #[arg(long, default_value_t = 30.0)]
         radius_arcsec: f64,
@@ -113,17 +118,35 @@ enum Commands {
         #[arg(long)]
         csv: PathBuf,
     },
-    /// Mine archival DESI Legacy cutouts with Layer 1 morphology / ONNX embeddings to surface mergers & lenses
+    /// Mine archival DESI Legacy / Pan-STARRS PS1 cutouts with Layer 1 morphology / ONNX embeddings to surface mergers & lenses
     MineDesi {
         /// Semicolon-separated list of `label:ra,dec` or `ra,dec` targets (defaults to a curated galaxy/merger test field)
         #[arg(long)]
         coords: Option<String>,
+        /// Archival survey: `auto` (DESI DR10 -> Pan-STARRS PS1 fallback), `desi`, or `panstarrs`
+        #[arg(long, default_value = "auto")]
+        survey: String,
         /// Cutout pixel width/height (default 96)
         #[arg(long, default_value_t = 96)]
         size: u32,
         /// Number of top anomalies to render as PNG cutouts
         #[arg(long, default_value_t = 3)]
         render_top: usize,
+    },
+    /// Emit or execute the confined `lightkurve` TESS PLD detrending + single-transit worker template
+    PldTemplate {
+        /// TESS target identifier (e.g. "TIC 25155310", "Pi Mensae")
+        #[arg(long)]
+        target: String,
+        /// Optional TESS sector number
+        #[arg(long)]
+        sector: Option<u32>,
+        /// Minimum negative dip significance in robust MAD sigma
+        #[arg(long, default_value_t = 4.5)]
+        dip_sigma: f64,
+        /// Execute immediately inside `astro-sandbox` instead of printing the script
+        #[arg(long, default_value_t = false)]
+        run: bool,
     },
     /// Generate a Morning Discovery Digest (Markdown + JSONL export) from the local SQLite triage queue
     Digest {
@@ -198,9 +221,26 @@ async fn main() -> Result<()> {
         Commands::InspectLc { csv } => cmd_inspect_lc(&csv, cli.json),
         Commands::MineDesi {
             coords,
+            survey,
             size,
             render_top,
-        } => cmd_mine_desi(&data_dir, coords.as_deref(), size, render_top, cli.json).await,
+        } => {
+            cmd_mine_desi(
+                &data_dir,
+                coords.as_deref(),
+                &survey,
+                size,
+                render_top,
+                cli.json,
+            )
+            .await
+        }
+        Commands::PldTemplate {
+            target,
+            sector,
+            dip_sigma,
+            run,
+        } => cmd_pld_template(&data_dir, &target, sector, dip_sigma, run, cli.json).await,
         Commands::Digest {
             min_surprise,
             per_domain,
@@ -483,9 +523,10 @@ async fn cmd_crossmatch(ra: f64, dec: f64, radius_arcsec: f64, as_json: bool) ->
         );
         println!("  [taurid] {}", taurid.note);
         for m in &report.matches {
+            let z_str = m.redshift.map(|z| format!(" z={z:.5}")).unwrap_or_default();
             println!(
-                "  [{:>14}] {:24} ({:<14}) sep={:.2}\"",
-                m.catalog, m.identifier, m.object_type, m.separation_arcsec
+                "  [{:>14}] {:24} ({:<14}) sep={:.2}\"{}",
+                m.catalog, m.identifier, m.object_type, m.separation_arcsec, z_str
             );
         }
         for d in &report.diagnostics {
@@ -591,18 +632,24 @@ async fn cmd_inspect_fink(
         &out_path,
         &TripletOptions::default(),
     )?;
-    let triage = score_cutout_pair(&cutout.science, &cutout.reference, &TriagePolicy::default())?;
+    let triage = score_difference_cutout(&cutout.difference, &TriagePolicy::default(), Some(8))?;
 
     if as_json {
         let env = AuxResponse::ok(
             format!(
-                "Rendered live Fink triplet for {object_id} ({}x{}, peak SNR={:.2}, cosmic_ray={})",
+                "Rendered live Fink triplet for {object_id} ({}x{}, diff-ROI SNR={:.2}, cosmic_ray={})",
                 cutout.science.width,
                 cutout.science.height,
                 triage.peak_snr,
                 triage.likely_cosmic_ray
             ),
-            json!({ "object_id": object_id, "triplet": meta, "triage": triage }),
+            json!({
+                "object_id": object_id,
+                "coord": cutout.meta.as_ref().and_then(|m| m.coord),
+                "object_meta": cutout.meta,
+                "triplet": meta,
+                "triage": triage
+            }),
             Vec::new(),
         );
         println!("{}", serde_json::to_string_pretty(&env)?);
@@ -611,10 +658,25 @@ async fn cmd_inspect_fink(
             "Live Fink triplet rendered for {object_id} ({}x{}):",
             cutout.science.width, cutout.science.height
         );
+        if let Some(m) = &cutout.meta {
+            if let Some(c) = m.coord {
+                println!(
+                    "  Coord/Meta  : {} | epochs={} | mag={}",
+                    c.to_sexagesimal(),
+                    m.n_epochs,
+                    m.latest_magpsf
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "?".into())
+                );
+            }
+        }
         println!("  Triplet PNG : {}", meta.path);
         println!(
-            "  Triage      : peak_snr={:.2}, surprise={:.3}, sharpness={:.2}, cosmic_ray={}",
+            "  Triage      : diff_roi_snr={:.2}, peak=({},{}), val={:.2}, surprise={:.3}, sharpness={:.2}, cosmic_ray={}",
             triage.peak_snr,
+            triage.peak_x,
+            triage.peak_y,
+            triage.peak_value,
             triage.score.surprise,
             triage.sharpness_ratio,
             triage.likely_cosmic_ray
@@ -716,10 +778,12 @@ fn cmd_inspect_lc(csv_path: &Path, as_json: bool) -> Result<()> {
 async fn cmd_mine_desi(
     data_dir: &Path,
     coords_arg: Option<&str>,
+    survey_arg: &str,
     size_px: u32,
     render_top: usize,
     as_json: bool,
 ) -> Result<()> {
+    let survey = ArchivalCutoutSurvey::parse_str(survey_arg)?;
     // Curated public DESI DR10 test field if --coords is omitted:
     // mix of regular elliptical/spiral galaxies + iconic interacting merger pair (Arp 240 / NGC 5257-58)
     let targets: Vec<(String, SkyCoord)> = match coords_arg {
@@ -762,20 +826,25 @@ async fn cmd_mine_desi(
     };
 
     let client = AstroHttpClient::new(25)?;
-    let fetcher = DesiCutoutFetcher::new(client, "ls-dr10");
-    let (fetched, diagnostics) = fetcher.fetch_fits_batch(&targets, size_px, 0.262).await;
+    let (fetched, diagnostics) =
+        fetch_archival_fits_batch(&client, &targets, size_px, 0.262, survey).await;
     anyhow::ensure!(
         !fetched.is_empty(),
-        "failed to fetch any DESI Legacy cutouts ({} diagnostic(s))",
+        "failed to fetch any archival cutouts ({} diagnostic(s))",
         diagnostics.len()
     );
 
+    let survey_by_id: std::collections::BTreeMap<String, String> = fetched
+        .iter()
+        .map(|f| (f.label.clone(), f.survey.clone()))
+        .collect();
+
     let samples: Vec<CutoutSample> = fetched
         .iter()
-        .map(|(label, coord, fits)| CutoutSample {
-            id: label.clone(),
-            coord: Some(*coord),
-            image: fits.image.clone(),
+        .map(|item| CutoutSample {
+            id: item.label.clone(),
+            coord: Some(item.coord),
+            image: item.fits.image.clone(),
         })
         .collect();
 
@@ -804,15 +873,29 @@ async fn cmd_mine_desi(
                 arts.push(meta.path);
             }
         }
+        let src_survey = survey_by_id
+            .get(&item.id)
+            .map(String::as_str)
+            .unwrap_or("desi_dr10");
+        let source_key = if src_survey == "panstarrs_ps1" {
+            "panstarrs_ps1_miner"
+        } else {
+            "desi_legacy_miner"
+        };
+        let survey_tag = if src_survey == "panstarrs_ps1" {
+            "PS1"
+        } else {
+            "DESI"
+        };
         let mut pkt = CandidatePacket::new(
             item.id.clone(),
-            "desi_legacy_miner",
+            source_key,
             DomainTag::ArchivalCutoutAnomaly,
             SignalModality::Image2d,
             Epoch::now(),
             item.score.clone(),
             format!(
-                "DESI cutout {} (A={:.2}, G={:.2}, e={:.2}, dist={:.3}, flags={:?})",
+                "{survey_tag} cutout {} (A={:.2}, G={:.2}, e={:.2}, dist={:.3}, flags={:?})",
                 item.id,
                 item.morphology.asymmetry,
                 item.morphology.gini,
@@ -823,19 +906,26 @@ async fn cmd_mine_desi(
         )
         .with_coord(item.coord);
         pkt.artifact_paths = arts;
-        pkt.metrics = serde_json::to_value(&item.morphology)?;
+        let mut mval = serde_json::to_value(&item.morphology)?;
+        if let Some(obj) = mval.as_object_mut() {
+            obj.insert("survey".to_string(), json!(src_survey));
+        }
+        pkt.metrics = mval;
         store.upsert(&pkt)?;
     }
 
     if as_json {
         let env = AuxResponse::ok(
             format!(
-                "Mined {}/{} DESI cutouts via {}",
+                "Mined {}/{} archival cutouts (survey={}) via {}",
                 fetched.len(),
                 targets.len(),
+                survey.as_str(),
                 selection.active_backend
             ),
             json!({
+                "survey": survey.as_str(),
+                "survey_provenance": survey_by_id,
                 "embedder": selection,
                 "mined": ranked,
                 "rendered_artifacts": rendered,
@@ -846,17 +936,23 @@ async fn cmd_mine_desi(
         println!("{}", serde_json::to_string_pretty(&env)?);
     } else {
         println!(
-            "DESI Legacy Cutout Miner ({}/{} fetched, backend={}):",
+            "Archival Cutout Miner ({}/{} fetched, survey={}, backend={}):",
             fetched.len(),
             targets.len(),
+            survey.as_str(),
             selection.active_backend
         );
         println!("  Note: {}", selection.note);
         for item in &ranked {
+            let prov = survey_by_id
+                .get(&item.id)
+                .map(String::as_str)
+                .unwrap_or("desi_dr10");
             println!(
-                "  [surprise={:.3} dist={:.3}] {:24} A={:.2} G={:.2} e={:.2} m1={:.2} {:?}",
+                "  [surprise={:.3} dist={:.3} {:13}] {:24} A={:.2} G={:.2} e={:.2} m1={:.2} {:?}",
                 item.score.surprise,
                 item.cosine_distance_to_centroid,
+                prov,
                 item.id,
                 item.morphology.asymmetry,
                 item.morphology.gini,
@@ -867,6 +963,63 @@ async fn cmd_mine_desi(
         }
         for p in &rendered {
             println!("  Rendered PNG: {p}");
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_pld_template(
+    data_dir: &Path,
+    target: &str,
+    sector: Option<u32>,
+    dip_sigma: f64,
+    run: bool,
+    as_json: bool,
+) -> Result<()> {
+    let req = TessPldRequest {
+        target: target.to_string(),
+        sector,
+        dip_sigma,
+        min_points: 3,
+        pld_components: 5,
+    };
+    let script = render_tess_pld_single_transit_script(&req)?;
+    if !run {
+        if as_json {
+            let env = AuxResponse::ok(
+                format!("Generated TESS PLD single-transit sandbox template for {target}"),
+                json!({ "template": "tess_pld_single_transit", "request": req, "script": script }),
+                Vec::new(),
+            );
+            println!("{}", serde_json::to_string_pretty(&env)?);
+        } else {
+            println!("{script}");
+        }
+        return Ok(());
+    }
+
+    let cfg = SandboxConfig {
+        data_dir: Some(data_dir.to_path_buf()),
+        timeout_secs: 60,
+        ..Default::default()
+    };
+    let out = run_python_script(&cfg, &script)
+        .await
+        .map_err(|d| anyhow::anyhow!("{}: {}", d.upstream, d.root_cause))?;
+    if as_json {
+        let env = AuxResponse::ok(
+            format!(
+                "Ran TESS PLD template for {target} (exit={} in {}ms)",
+                out.exit_code, out.duration_ms
+            ),
+            out,
+            Vec::new(),
+        );
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!("{}", out.stdout.trim());
+        if !out.stderr.trim().is_empty() {
+            eprintln!("{}", out.stderr.trim());
         }
     }
     Ok(())

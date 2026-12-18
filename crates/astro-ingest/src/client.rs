@@ -29,6 +29,7 @@ pub const DEFAULT_ALLOWED_HOSTS: &[&str] = &[
     "cgi.minorplanetcenter.net",
     "ssd-api.jpl.nasa.gov",
     "ned.ipac.caltech.edu",
+    "ps1images.stsci.edu",
 ];
 
 /// Outbound HTTP client enforcing HTTPS-only + host allowlist + honest diagnostics.
