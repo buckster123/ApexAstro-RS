@@ -70,6 +70,8 @@ pub struct AstroHudApp {
     note_draft: String,
     chat_draft: String,
     chat_wide: bool,
+    chat_composer_focused: bool,
+    last_composer_h: f32,
     quit_sent: bool,
 }
 
@@ -118,6 +120,8 @@ impl AstroHudApp {
             note_draft: String::new(),
             chat_draft: String::new(),
             chat_wide: false,
+            chat_composer_focused: false,
+            last_composer_h: 56.0,
             quit_sent: false,
         }
     }
@@ -893,19 +897,19 @@ impl AstroHudApp {
 
         ui.separator();
 
-        // Reserve space at bottom for optional permission card + status + input bar
+        // Reserve space at bottom for optional permission card + status + auto-expanding composer
         let perm_h = if snap.pending_permission.is_some() {
-            98.0
+            102.0
         } else {
             0.0
         };
-        let input_area_h = perm_h
-            + if snap.chat_status.is_some() {
-                82.0
-            } else {
-                58.0
-            };
-        let scroll_h = (ui.available_height() - input_area_h).max(160.0);
+        let status_h = if snap.chat_status.is_some() {
+            26.0
+        } else {
+            0.0
+        };
+        let composer_h = self.last_composer_h.clamp(48.0, 276.0);
+        let scroll_h = (ui.available_height() - perm_h - status_h - composer_h - 18.0).max(120.0);
 
         ScrollArea::vertical()
             .id_salt("castor_chat_scroll")
@@ -1038,16 +1042,39 @@ impl AstroHudApp {
             ui.add_space(3.0);
         }
 
-        ui.horizontal(|ui| {
+        // Intercept plain Enter while composer is focused so it sends without inserting `\n`;
+        // Shift+Enter passes straight through to `TextEdit::multiline` to insert a real newline.
+        let send_via_enter = if self.chat_composer_focused && !snap.chat_busy {
+            ui.input_mut(|i| {
+                if !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                } else {
+                    false
+                }
+            })
+        } else {
+            false
+        };
+
+        let composer_resp = ui.with_layout(Layout::left_to_right(Align::BOTTOM), |ui| {
             let input_w = (ui.available_width() - 78.0).max(120.0);
-            let resp = ui.add_enabled(
-                !snap.chat_busy,
-                egui::TextEdit::singleline(&mut self.chat_draft)
-                    .desired_width(input_w)
-                    .font(FontId::proportional(14.5))
-                    .hint_text("Ask CASTOR about the sky, DSN, aurora, or ZTF..."),
-            );
-            let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let mut focused = false;
+            ScrollArea::vertical()
+                .id_salt("castor_composer_scroll")
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    let resp = ui.add_enabled(
+                        !snap.chat_busy,
+                        egui::TextEdit::multiline(&mut self.chat_draft)
+                            .desired_width(input_w)
+                            .desired_rows(2)
+                            .font(FontId::proportional(14.5))
+                            .hint_text("Ask CASTOR... (Enter to send, Shift+Enter for newline)"),
+                    );
+                    focused = resp.has_focus();
+                });
+            self.chat_composer_focused = focused;
+
             let send_clicked = ui
                 .add_enabled(
                     !snap.chat_busy && !self.chat_draft.trim().is_empty(),
@@ -1061,11 +1088,17 @@ impl AstroHudApp {
                     .corner_radius(CornerRadius::same(6)),
                 )
                 .clicked();
-            if (enter_pressed || send_clicked) && !self.chat_draft.trim().is_empty() {
+            if (send_via_enter || send_clicked) && !self.chat_draft.trim().is_empty() {
                 let prompt = std::mem::take(&mut self.chat_draft);
+                self.last_composer_h = 56.0;
                 self.submit_chat_prompt(prompt, snap.chat_backend);
             }
         });
+        if !self.chat_draft.is_empty() {
+            self.last_composer_h = composer_resp.response.rect.height().clamp(52.0, 272.0);
+        } else {
+            self.last_composer_h = 56.0;
+        }
     }
 
     fn render_tab_helio(&mut self, ui: &mut egui::Ui, snap: &HudSnapshot) {
