@@ -15,6 +15,7 @@ use eframe::egui::{
 use tokio::sync::mpsc;
 
 use crate::chat::{ChatBackend, ChatCommand};
+use crate::markdown::{render_markdown, BOLD_FONT_FAMILY};
 use crate::shader_widget::{paint_heliosphere, HelioWgpuPipeline};
 use crate::state::{HudAction, HudSnapshot, HudTab, PinnedPlate};
 
@@ -941,14 +942,18 @@ impl AstroHudApp {
                             } else {
                                 msg.text.as_str()
                             };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(body)
-                                        .size(14.5)
-                                        .color(Color32::from_rgb(225, 238, 248)),
-                                )
-                                .wrap(),
-                            );
+                            if msg.role == "assistant" {
+                                render_markdown(ui, body, 14.5);
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(body)
+                                            .size(14.5)
+                                            .color(Color32::from_rgb(225, 238, 248)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         });
                     ui.add_space(8.0);
                 }
@@ -1879,6 +1884,36 @@ fn configure_readable_telemetry_theme(ctx: &egui::Context) {
             break;
         }
     }
+
+    let bold_candidates = [
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+        "/usr/share/fonts/truetype/lato/Lato-Bold.ttf",
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-M.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
+    ];
+    let prop_fallback = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mut bold_family_list = Vec::new();
+    for path in bold_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "hud_bold_ttf".to_owned(),
+                FontData::from_owned(bytes).into(),
+            );
+            bold_family_list.push("hud_bold_ttf".to_owned());
+            break;
+        }
+    }
+    bold_family_list.extend(prop_fallback);
+    fonts
+        .families
+        .insert(FontFamily::Name(BOLD_FONT_FAMILY.into()), bold_family_list);
 
     let mono_candidates = [
         "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
