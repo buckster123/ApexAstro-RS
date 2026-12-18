@@ -9,7 +9,7 @@ use astro_triage::TimeSeriesTriageResult;
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 
-use crate::chat::{ChatBackend, ChatMessage};
+use crate::chat::{ChatBackend, ChatMessage, PendingPermission};
 
 /// Active tab inside the Mission Control Console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -109,6 +109,7 @@ pub struct HudSnapshot {
     pub gemini_key_available: bool,
     pub chat_busy: bool,
     pub chat_status: Option<String>,
+    pub pending_permission: Option<PendingPermission>,
     pub chat_messages: Vec<ChatMessage>,
     pub nordic_station: String,
     pub watch: WatchSchedule,
@@ -144,6 +145,7 @@ impl Default for HudSnapshot {
             gemini_key_available: false,
             chat_busy: false,
             chat_status: None,
+            pending_permission: None,
             chat_messages: Vec::new(),
             nordic_station: "ABK".to_string(),
             watch: WatchSchedule::default(),
@@ -225,6 +227,7 @@ impl HudSnapshot {
             agy_available: self.agy_available,
             gemini_key_available: self.gemini_key_available,
             chat_busy: self.chat_busy,
+            pending_permission: self.pending_permission.clone(),
             nordic_station: self.nordic_station.clone(),
             watch: self.watch.clone(),
             busy_status: self.busy_status.clone(),
@@ -255,6 +258,8 @@ pub struct HudPublicState {
     pub agy_available: bool,
     pub gemini_key_available: bool,
     pub chat_busy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_permission: Option<PendingPermission>,
     pub nordic_station: String,
     pub watch: WatchSchedule,
     #[serde(skip_serializing_if = "Option::is_none")]
