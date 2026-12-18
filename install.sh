@@ -11,6 +11,7 @@ DATA_DIR="${APEX_ASTRO_DATA_DIR:-$HOME/.apex-astro}"
 APEXOS_DIR=""
 WITH_PYTHON_VENV=0
 WITH_ONNX=0
+WITH_HUD=0
 FORCE_LOW_RAM=0
 NO_SWAP=0
 
@@ -22,6 +23,7 @@ Options:
   --bin-dir <DIR>       Install binaries to DIR (default: ~/.local/bin)
   --data-dir <DIR>      Initialize ApexAstro data dir (default: ~/.apex-astro)
   --apexos-dir <DIR>    Print/stage ApexOS-RS plugins.toml snippet for DIR
+  --with-hud            Also build & install the native GPU Mission HUD (`astro-hud`)
   --with-python         Create optional ~/.apex-astro/.venv with astropy/lightkurve/astroquery
   --onnx                Build with optional ONNX Runtime (`ort`) triage engine enabled
   --low-ram             Force low-RAM build mode (-j1/2, opt-level=2, LTO off, swap top-up)
@@ -35,6 +37,7 @@ while [[ $# -gt 0 ]]; do
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
     --data-dir) DATA_DIR="$2"; shift 2 ;;
     --apexos-dir) APEXOS_DIR="$2"; shift 2 ;;
+    --with-hud) WITH_HUD=1; shift ;;
     --with-python) WITH_PYTHON_VENV=1; shift ;;
     --onnx) WITH_ONNX=1; shift ;;
     --low-ram) FORCE_LOW_RAM=1; shift ;;
@@ -138,6 +141,9 @@ elif [[ "$AVAIL_KB" -gt 0 && "$AVAIL_KB" -lt 8388608 ]]; then
 fi
 
 CARGO_ARGS=(--manifest-path "$REPO_DIR/Cargo.toml" --release --bin apex-astro --bin astro-mcp)
+if [[ "$WITH_HUD" -eq 1 ]]; then
+  CARGO_ARGS+=(--bin astro-hud)
+fi
 if [[ -f "$REPO_DIR/Cargo.lock" ]]; then
   CARGO_ARGS+=(--locked)
 fi
@@ -154,10 +160,23 @@ remove_build_swap
 mkdir -p "$BIN_DIR" "$DATA_DIR/artifacts" "$DATA_DIR/policies"
 install -m 0755 "$REPO_DIR/target/release/apex-astro" "$BIN_DIR/apex-astro"
 install -m 0755 "$REPO_DIR/target/release/astro-mcp"  "$BIN_DIR/astro-mcp"
+if [[ "$WITH_HUD" -eq 1 ]]; then
+  install -m 0755 "$REPO_DIR/target/release/astro-hud" "$BIN_DIR/astro-hud"
+fi
 
 echo "==> Installed:"
 echo "    $BIN_DIR/apex-astro"
 echo "    $BIN_DIR/astro-mcp"
+if [[ "$WITH_HUD" -eq 1 ]]; then
+  echo "    $BIN_DIR/astro-hud (GPU Mission HUD + CASTOR ACP Chat)"
+  if command -v agy >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/agy" ]]; then
+    echo "    AGY CLI detected — onboard CASTOR chat will use native \`agy acp\` subscription piggyback."
+  elif [[ -n "${GEMINI_API_KEY:-${GOOGLE_API_KEY:-}}" ]]; then
+    echo "    GEMINI_API_KEY detected — onboard CASTOR chat will use Gemini REST API fallback."
+  else
+    echo "    Note: install Antigravity CLI (\`agy\`) or export GEMINI_API_KEY to enable onboard CASTOR chat."
+  fi
+fi
 echo "    Data dir: $DATA_DIR"
 
 if [[ "$WITH_PYTHON_VENV" -eq 1 ]]; then
