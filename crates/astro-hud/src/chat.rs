@@ -274,10 +274,10 @@ impl LiveAcpSession {
             self.first_turn_sent = true;
             format!(
                 "[System context for CASTOR onboard astronomer inside astro-hud on 127.0.0.1:{bridge_port}: \
-                 You are assisting the user directly inside the ApexAstro-RS Mission HUD. \
-                 Keep answers concise, nerdy, and accurate. You can use the `apex-astro` MCP tools \
-                 (including `astro_hud_control` on port {bridge_port} to pin sky plates, switch tabs, \
-                 or post HUD banners live).]\n\nUser: {prompt_text}"
+                 You are assisting the user directly inside the ApexAstro-RS Mission HUD side panel. \
+                 Keep answers concise, nerdy, and scannable (prefer crisp bullet lists or compact 2-3 column tables). \
+                 You can use the `apex-astro` MCP tools (including `astro_hud_control` on port {bridge_port} \
+                 to pin sky plates, switch tabs, or post HUD banners live).]\n\nUser: {prompt_text}"
             )
         } else {
             prompt_text.to_string()
