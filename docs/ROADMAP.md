@@ -59,3 +59,10 @@ Tracking our progress from initial scaffold to autonomous, self-evolving cosmic 
 - [x] **Module E — Open Seismology & Infrasound Bolide Correlator (`astro_correlate_seismo`, `apex-astro seismo`):** Live GEOFON + USGS FDSN event feeds + EarthScope / UIB Norway EIDA / GEOFON miniSEED waveform dataselect with pure-Rust miniSEED 2.0 (STEIM-1/STEIM-2/INT32/FLOAT32/FLOAT64) decoding, STA/LTA shockwave triggers, and acoustic bolide travel-time windows.
 - [ ] **Module A — Live VHF Meteor Scatter Radar (`--features sdr`, awaits RTL-SDR hardware)**
 - [ ] **Module F — Colony Mesh Parallax & Nightly Detector Federation (awaits multi-node deployment)**
+
+---
+
+## Phase 6 — Native GPU Mission HUD (`astro-hud`), Two-Way Agent Bridge & ACP Chat 🚧 In Progress
+- [x] **Slice H1 — SolarHam GPU Floating Widget & Mission Control Console (`crates/astro-hud`):** Frameless draggable always-on-top `eframe`/`wgpu` HUD with live 60fps WGSL Heliosphere/Aurora shader (`heliosphere.wgsl`) + zero-GPU vector fallback, 5 live telemetry tabs (Space Weather & Nordic Mag, NASA DSN & SatNOGS, GPU Sky Plate Inspector, Pure-Rust TESS Hunter, Auto-Watch & Co-Op Notes).
+- [x] **Slice H2 — Two-Way Loopback Agent ↔ HUD Bridge (`127.0.0.1:7420`, `astro_hud_control` MCP tool #16):** Live `GET /state` & `POST /command` allowing autonomous agents to push sky plates, banners, tab switches, watch schedules, and read human notes in real time.
+- [ ] **Slice H3 — Onboard Astronomer Chat Drawer (`agy acp` native piggyback + Gemini REST API fallback).**
