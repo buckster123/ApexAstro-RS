@@ -69,6 +69,7 @@ pub struct AstroHudApp {
     tess_sector_input: String,
     note_draft: String,
     chat_draft: String,
+    chat_wide: bool,
     quit_sent: bool,
 }
 
@@ -116,6 +117,7 @@ impl AstroHudApp {
             tess_sector_input: "27".into(),
             note_draft: String::new(),
             chat_draft: String::new(),
+            chat_wide: false,
             quit_sent: false,
         }
     }
@@ -507,16 +509,22 @@ impl AstroHudApp {
     ) {
         let bg = Color32::from_rgba_unmultiplied(10, 15, 26, panel_alpha);
 
-        // Collapsible right-hand CASTOR Astronomer Chat Drawer
+        // Collapsible right-hand CASTOR Astronomer Chat Drawer (Slim 400px | Wide 640px)
         if snap.chat_open {
             let chat_frame = Frame::NONE
                 .fill(Color32::from_rgba_unmultiplied(12, 19, 33, panel_alpha))
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 76, 108)))
                 .inner_margin(Margin::same(12));
-            egui::SidePanel::right("castor_comms_panel")
+            let panel_id = if self.chat_wide {
+                "castor_comms_panel_wide"
+            } else {
+                "castor_comms_panel_slim"
+            };
+            let default_w = if self.chat_wide { 640.0 } else { 400.0 };
+            egui::SidePanel::right(panel_id)
                 .resizable(true)
-                .default_width(390.0)
-                .width_range(310.0..=540.0)
+                .default_width(default_w)
+                .width_range(320.0..=820.0)
                 .frame(chat_frame)
                 .show(ctx, |ui| {
                     self.render_castor_chat_drawer(ui, snap);
@@ -780,6 +788,17 @@ impl AstroHudApp {
                     .clicked()
                 {
                     self.send_chat(ChatCommand::ResetSession);
+                }
+                if ui
+                    .add(pill_button(
+                        if self.chat_wide { "Slim" } else { "Wide" },
+                        self.chat_wide,
+                        Color32::from_rgb(110, 200, 255),
+                    ))
+                    .on_hover_text("Toggle Wide (640px) vs Slim (400px) chat drawer")
+                    .clicked()
+                {
+                    self.chat_wide = !self.chat_wide;
                 }
                 if snap.chat_busy
                     && ui

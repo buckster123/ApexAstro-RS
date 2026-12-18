@@ -124,41 +124,15 @@ pub fn render_markdown(ui: &mut egui::Ui, text: &str, base_size: f32) {
                     });
             }
             MdBlock::Table { headers, rows } => {
-                Frame::NONE
-                    .fill(Color32::from_rgb(11, 18, 32))
-                    .corner_radius(CornerRadius::same(6))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 74, 106)))
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        egui::Grid::new(ui.id().with(("md_tbl", idx)))
-                            .striped(true)
-                            .spacing(egui::Vec2::new(10.0, 4.0))
-                            .show(ui, |ui| {
-                                for h in headers {
-                                    let job = build_inline_layout_job(
-                                        h,
-                                        (base_size - 1.0).max(12.0),
-                                        Color32::from_rgb(125, 225, 250),
-                                        true,
-                                    );
-                                    ui.add(egui::Label::new(job).wrap());
-                                }
-                                ui.end_row();
-                                for row in rows {
-                                    for cell in row {
-                                        let job = build_inline_layout_job(
-                                            cell,
-                                            (base_size - 1.0).max(12.0),
-                                            Color32::from_rgb(218, 234, 246),
-                                            false,
-                                        );
-                                        ui.add(egui::Label::new(job).wrap());
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    });
+                let avail_w = ui.available_width();
+                let col_count = headers.len().max(1);
+                // In narrow sidebars (< 520px or < 145px per column), render each row as a crisp
+                // stacked telemetry card so words never get chopped mid-syllable.
+                if avail_w < 520.0 || (avail_w / col_count as f32) < 145.0 {
+                    render_adaptive_table_cards(ui, headers, rows, base_size);
+                } else {
+                    render_wide_table_grid(ui, idx, headers, rows, base_size);
+                }
             }
             MdBlock::HorizontalRule => {
                 ui.add_space(2.0);
@@ -172,6 +146,143 @@ pub fn render_markdown(ui: &mut egui::Ui, text: &str, base_size: f32) {
             }
         }
     }
+}
+
+/// Narrow-sidebar adaptive card layout for Markdown tables (zero syllable-chopping!).
+fn render_adaptive_table_cards(
+    ui: &mut egui::Ui,
+    headers: &[String],
+    rows: &[Vec<String>],
+    base_size: f32,
+) {
+    let text_sz = (base_size - 0.5).max(12.5);
+    let key_sz = (base_size - 2.0).max(11.5);
+    for (r_idx, row) in rows.iter().enumerate() {
+        if r_idx > 0 {
+            ui.add_space(5.0);
+        }
+        let fill = if r_idx % 2 == 0 {
+            Color32::from_rgb(13, 22, 38)
+        } else {
+            Color32::from_rgb(16, 27, 45)
+        };
+        Frame::NONE
+            .fill(fill)
+            .corner_radius(CornerRadius::same(6))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 74, 106)))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // First column becomes the bold card title; if a short last column looks like
+                // a status badge (3+ cols), display it cleanly alongside the title.
+                if let Some(first_val) = row.first() {
+                    let show_status_badge = row.len() >= 3
+                        && row
+                            .last()
+                            .map(|s| s.len() <= 24 && !s.contains('`'))
+                            .unwrap_or(false);
+                    ui.horizontal_wrapped(|ui| {
+                        let title_job = build_inline_layout_job(
+                            first_val,
+                            base_size,
+                            Color32::from_rgb(120, 232, 250),
+                            true,
+                        );
+                        ui.add(egui::Label::new(title_job).wrap());
+                        if show_status_badge {
+                            if let Some(last_val) = row.last() {
+                                ui.add_space(6.0);
+                                let badge_job = build_inline_layout_job(
+                                    &format!("[{last_val}]"),
+                                    key_sz,
+                                    Color32::from_rgb(95, 238, 192),
+                                    true,
+                                );
+                                ui.add(egui::Label::new(badge_job).wrap());
+                            }
+                        }
+                    });
+
+                    let end_idx = if show_status_badge {
+                        row.len() - 1
+                    } else {
+                        row.len()
+                    };
+                    for (c_idx, cell) in row.iter().enumerate().take(end_idx).skip(1) {
+                        if cell.trim().is_empty() {
+                            continue;
+                        }
+                        ui.add_space(2.0);
+                        let hdr = headers.get(c_idx).map(String::as_str).unwrap_or("");
+                        if !hdr.is_empty() {
+                            ui.label(
+                                RichText::new(format!("{hdr}:"))
+                                    .size(key_sz)
+                                    .color(Color32::from_rgb(142, 178, 206)),
+                            );
+                        }
+                        let val_job = build_inline_layout_job(
+                            cell,
+                            text_sz,
+                            Color32::from_rgb(225, 238, 248),
+                            false,
+                        );
+                        ui.add(egui::Label::new(val_job).wrap());
+                    }
+                }
+            });
+    }
+}
+
+/// Wide-panel horizontal-scrollable multi-column table grid (never crushes columns).
+fn render_wide_table_grid(
+    ui: &mut egui::Ui,
+    idx: usize,
+    headers: &[String],
+    rows: &[Vec<String>],
+    base_size: f32,
+) {
+    let cell_sz = (base_size - 0.5).max(12.5);
+    Frame::NONE
+        .fill(Color32::from_rgb(11, 18, 32))
+        .corner_radius(CornerRadius::same(6))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 74, 106)))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::horizontal()
+                .id_salt(("md_tbl_scroll", idx))
+                .show(ui, |ui| {
+                    egui::Grid::new(ui.id().with(("md_tbl", idx)))
+                        .striped(true)
+                        .min_col_width(96.0)
+                        .spacing(egui::Vec2::new(16.0, 6.0))
+                        .show(ui, |ui| {
+                            for h in headers {
+                                let job = build_inline_layout_job(
+                                    h,
+                                    cell_sz,
+                                    Color32::from_rgb(125, 225, 250),
+                                    true,
+                                );
+                                ui.add(egui::Label::new(job));
+                            }
+                            ui.end_row();
+                            for row in rows {
+                                for cell in row {
+                                    let job = build_inline_layout_job(
+                                        cell,
+                                        cell_sz,
+                                        Color32::from_rgb(222, 236, 248),
+                                        false,
+                                    );
+                                    ui.add(egui::Label::new(job).wrap());
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
 }
 
 /// Build an `egui::text::LayoutJob` for a single inline-formatted Markdown string.
@@ -389,18 +500,18 @@ pub fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
             }
         }
 
-        // Bold: **...** or __...__
+        // Bold: **...** or __...__ (supports nested inline `code` spans like **Seismo (`IU.KONO`)**)
         if (input[i..].starts_with("**") || input[i..].starts_with("__")) && i + 2 < input.len() {
             let delim = &input[i..i + 2];
             if let Some(rel_end) = input[i + 2..].find(delim) {
                 let content = &input[i + 2..i + 2 + rel_end];
                 if !content.is_empty() {
                     flush_plain(&mut buf, &mut out);
-                    // Preserve nested inline code inside bold if present (e.g. **`A11LaYG`**)
-                    if content.starts_with('`') && content.ends_with('`') && content.len() >= 3 {
-                        out.push(InlineSpan::Code(content[1..content.len() - 1].to_string()));
-                    } else {
-                        out.push(InlineSpan::Bold(content.to_string()));
+                    for inner in parse_inline_spans(content) {
+                        match inner {
+                            InlineSpan::Plain(s) => out.push(InlineSpan::Bold(s)),
+                            other => out.push(other),
+                        }
                     }
                     i += rel_end + 4;
                     continue;
@@ -522,13 +633,15 @@ mod tests {
     #[test]
     fn parses_inline_bold_code_italic_and_links() {
         let spans = parse_inline_spans(
-            "Check **`A11LaYG`** at *V=15.5* (`neo_score=100`) — see [JPL](https://ssd.jpl.nasa.gov).",
+            "Check **Seismo (`IU.KONO`)** at *V=15.5* (`neo_score=100`) — see [JPL](https://ssd.jpl.nasa.gov).",
         );
         assert_eq!(
             spans,
             vec![
                 InlineSpan::Plain("Check ".into()),
-                InlineSpan::Code("A11LaYG".into()),
+                InlineSpan::Bold("Seismo (".into()),
+                InlineSpan::Code("IU.KONO".into()),
+                InlineSpan::Bold(")".into()),
                 InlineSpan::Plain(" at ".into()),
                 InlineSpan::Italic("V=15.5".into()),
                 InlineSpan::Plain(" (".into()),
