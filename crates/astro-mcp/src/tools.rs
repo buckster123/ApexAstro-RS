@@ -20,7 +20,7 @@ pub fn all_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "astro_crossmatch_all",
-            "description": "Parallel cone-search across SIMBAD TAP (CDS/Harvard failover) and Gaia DR3 TAP (GAVO/ESA/VizieR failover) with ORDER BY DISTANCE ASC. Returns separation-sorted matches, novelty verdict, honest diagnostics, and follow-up affordances.",
+            "description": "Parallel cone-search across SIMBAD TAP (CDS/Harvard failover), Gaia DR3 TAP (GAVO/ESA/VizieR failover), and NASA/IPAC NED Extragalactic TAP (with redshift z) using ORDER BY DISTANCE ASC. Returns separation-sorted matches, novelty verdict, honest diagnostics, and follow-up affordances.",
             "inputSchema": {
                 "type": "object",
                 "required": ["ra_deg", "dec_deg"],
@@ -62,12 +62,20 @@ pub fn all_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "astro_run_sandbox_script",
-            "description": "Execute a confined, ephemeral Python analysis script (astropy/lightkurve/astroquery) with scrubbed environment, strict timeout, and token-budgeted output.",
+            "description": "Execute a confined, ephemeral Python analysis script (astropy/lightkurve/astroquery) or a built-in parameterized template (e.g. 'tess_pld_single_transit') with scrubbed environment, strict timeout, and token-budgeted output.",
             "inputSchema": {
                 "type": "object",
-                "required": ["script"],
                 "properties": {
-                    "script": { "type": "string", "description": "Python source code to execute inside the ephemeral sandbox" },
+                    "script": { "type": "string", "description": "Raw Python source code to execute inside the ephemeral sandbox (required unless 'template' is specified)" },
+                    "template": {
+                        "type": "string",
+                        "enum": ["tess_pld_single_transit"],
+                        "description": "Optional built-in vetted sandbox template (currently: 'tess_pld_single_transit')"
+                    },
+                    "template_args": {
+                        "type": "object",
+                        "description": "Arguments for the chosen template (for tess_pld_single_transit: { target, sector?, dip_sigma?, min_points?, pld_components? })"
+                    },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120, "default": 30 }
                 }
             }
@@ -95,7 +103,7 @@ pub fn all_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "astro_inspect_fink_object",
-            "description": "Fetch live Science, Template (Reference), and Difference cutouts from the Fink broker for a ZTF objectId, run Layer 1 PSF-vs-cosmic-ray triage, and render a real VLM [Science | Reference | Difference] PNG triplet.",
+            "description": "Fetch live Science, Template (Reference), Difference cutouts and slim RA/Dec/photometry metadata from the Fink broker for a ZTF objectId, run Layer 1 central-ROI PSF-vs-cosmic-ray triage on the PSF-matched Difference stamp, and render a real VLM [Science | Reference | Difference] PNG triplet.",
             "inputSchema": {
                 "type": "object",
                 "required": ["object_id"],
@@ -120,13 +128,13 @@ pub fn all_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "astro_mine_cutouts",
-            "description": "Unsupervised archival cutout miner (Phase 3): fetches live DESI Legacy FITS cutouts for a list of sky coordinates (or scans a local FITS directory), embeds each cutout via tier-aware ONNX or pure-Rust CAS/Gini/M20 morphology, ranks outliers, renders PNGs for top anomalies, and persists them to SQLite.",
+            "description": "Unsupervised archival cutout miner: fetches live DESI Legacy DR10 FITS cutouts with automatic Pan-STARRS1 (PS1, dec >= -30°) fallback for out-of-footprint targets, embeds each cutout via tier-aware ONNX or pure-Rust CAS/Gini/M20 morphology, ranks outliers, renders PNGs for top anomalies, and persists them to SQLite.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "targets": {
                         "type": "array",
-                        "description": "Array of {id?, ra_deg, dec_deg} targets to fetch from DESI Legacy Survey DR10",
+                        "description": "Array of {id?, ra_deg, dec_deg} targets to fetch from DESI Legacy DR10 / Pan-STARRS PS1",
                         "items": {
                             "type": "object",
                             "required": ["ra_deg", "dec_deg"],
@@ -136,6 +144,12 @@ pub fn all_tool_schemas() -> Vec<Value> {
                                 "dec_deg": { "type": "number" }
                             }
                         }
+                    },
+                    "survey": {
+                        "type": "string",
+                        "enum": ["auto", "desi", "panstarrs"],
+                        "default": "auto",
+                        "description": "Survey selection: 'auto' tries DESI DR10 first and falls back to Pan-STARRS PS1 (dec >= -30°)"
                     },
                     "size_px": { "type": "integer", "minimum": 32, "maximum": 256, "default": 96 },
                     "render_top": { "type": "integer", "minimum": 0, "maximum": 10, "default": 3 },

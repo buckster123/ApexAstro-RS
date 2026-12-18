@@ -5,6 +5,7 @@ pub mod crossmatch;
 pub mod desi;
 pub mod fink;
 pub mod mpc;
+pub mod panstarrs;
 pub mod tess;
 
 use anyhow::Result;
@@ -14,8 +15,11 @@ use async_trait::async_trait;
 pub use client::{AstroHttpClient, DEFAULT_ALLOWED_HOSTS};
 pub use crossmatch::{crossmatch_all, CatalogMatch, CrossmatchReport, NoveltyVerdict};
 pub use desi::DesiCutoutFetcher;
-pub use fink::{FinkTransientConnector, FinkTripletCutout};
+pub use fink::{FinkObjectMeta, FinkTransientConnector, FinkTripletCutout};
 pub use mpc::{assess_taurid_swarm, MpcNeoEntry, MpcNeocpConnector, TauridAssessment};
+pub use panstarrs::{
+    fetch_archival_fits_batch, ArchivalCutoutSurvey, FetchedArchivalCutout, PanStarrsCutoutFetcher,
+};
 pub use tess::{parse_lightcurve_csv, MastTessConnector, TicTarget};
 
 /// Generic ingestion source trait so astronomy streams (Fink, TESS, DESI, MPC)

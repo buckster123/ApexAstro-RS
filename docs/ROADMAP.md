@@ -26,7 +26,12 @@ Tracking our progress from initial scaffold to autonomous, self-evolving cosmic 
 - [x] **Rubin / Fink Live Transient Detective:** End-to-end live `Science`/`Template`/`Difference` `63×63` cutout fetch (`api.ztf.fink-portal.org/api/v1/cutouts`) → Layer 1 PSF-vs-cosmic-ray triage → pure-Rust VLM triplet PNG rendering (`apex-astro inspect-fink`, `astro_inspect_fink_object`).
 - [x] **NASA MAST / TESS Input Catalog & CSV Light-Curve Triage:** Live TIC cone search (`apex-astro tic`) + local CSV single-transit & Haar-wavelet scanner (`apex-astro inspect-lc`).
 - [x] **Standalone `install.sh`:** Idempotent installer supporting standalone mode (`~/.local/bin`, `~/.apex-astro/`), optional `--with-python` sandbox venv, and `--apexos-dir` hook.
-- [ ] **Follow-Up (Phase 2.5):** Full `lightkurve` PLD detrending worker script template, NED & Pan-STARRS cutouts, and automated morning discovery digest formatter.
+- [x] **Follow-Up (Phase 2.5) ✅ Shipped:**
+  - Fink PSF-matched `Difference` central-ROI triage (`score_difference_cutout`) + parallel `/api/v1/objects` RA/Dec/photometry metadata hydration
+  - Parallel NASA/IPAC NED Extragalactic TAP crossmatching (with spectroscopic/photometric redshift `z`) alongside SIMBAD & Gaia DR3
+  - STScI Pan-STARRS1 (`ps1images.stsci.edu`, `Dec >= -30°`) 3π-sky FITS cutout fetcher with automatic DESI DR10 out-of-footprint fallback (`survey=auto|desi|panstarrs`)
+  - Parameterized `lightkurve` TESS PLD detrending + single-transit & centroid-shift BEB vetting sandbox template (`tess_pld_single_transit`, `apex-astro pld-template`)
+  - Automated Morning Discovery Digest formatter (`astro_morning_digest`, `apex-astro digest`)
 
 ---
 

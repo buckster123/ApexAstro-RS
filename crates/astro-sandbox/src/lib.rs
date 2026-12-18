@@ -12,6 +12,9 @@ use astro_core::HonestDiagnostic;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+pub mod templates;
+pub use templates::{render_tess_pld_single_transit_script, TessPldRequest};
+
 /// Maximum stdout/stderr bytes returned in an AUX response (protects LLM context budgets).
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 

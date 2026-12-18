@@ -11,13 +11,16 @@ use astro_core::{
     TripletOptions,
 };
 use astro_ingest::{
-    assess_taurid_swarm, crossmatch_all, DesiCutoutFetcher, FinkTransientConnector,
-    MpcNeocpConnector, NoveltyVerdict,
+    assess_taurid_swarm, crossmatch_all, fetch_archival_fits_batch, ArchivalCutoutSurvey,
+    FinkTransientConnector, MpcNeocpConnector, NoveltyVerdict,
 };
-use astro_sandbox::{run_python_script, SandboxConfig};
+use astro_sandbox::{
+    render_tess_pld_single_transit_script, run_python_script, SandboxConfig, TessPldRequest,
+};
 use astro_triage::{
-    evaluate_policy, resolve_cutout_embedder, score_cutout_pair, score_timeseries, score_waterfall,
-    CutoutAnomalyMiner, CutoutSample, OnnxModelConfig, PolicyStore, TriagePolicy,
+    evaluate_policy, resolve_cutout_embedder, score_cutout_pair, score_difference_cutout,
+    score_timeseries, score_waterfall, CutoutAnomalyMiner, CutoutSample, OnnxModelConfig,
+    PolicyStore, TriagePolicy,
 };
 use serde_json::{json, Value};
 
@@ -426,8 +429,12 @@ fn tool_render_triplet(args: &Value, ctx: &AstroMcpContext) -> Result<ToolReply,
     )
     .map_err(|e| (-32603, e.to_string()))?;
 
-    let triage = score_cutout_pair(&sci.image, &reference.image, &TriagePolicy::default())
-        .map_err(|e| (-32603, e.to_string()))?;
+    let triage = match &diff_fits {
+        Some(d) => score_difference_cutout(&d.image, &TriagePolicy::default(), Some(8))
+            .map_err(|e| (-32603, e.to_string()))?,
+        None => score_cutout_pair(&sci.image, &reference.image, &TriagePolicy::default())
+            .map_err(|e| (-32603, e.to_string()))?,
+    };
 
     let mut next_actions = Vec::new();
     if let Some(coord) = sci.header.center_coord {
@@ -462,9 +469,45 @@ async fn tool_run_sandbox_script(
     args: &Value,
     ctx: &AstroMcpContext,
 ) -> Result<Value, (i32, String)> {
-    let script = args["script"]
-        .as_str()
-        .ok_or_else(|| (-32602, "script (string) is required".to_string()))?;
+    let script = if let Some(template_name) = args["template"].as_str() {
+        match template_name {
+            "tess_pld_single_transit" => {
+                let t_args = args
+                    .get("template_args")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let req: TessPldRequest = serde_json::from_value(t_args).map_err(|e| {
+                    (
+                        -32602,
+                        format!(
+                            "invalid template_args for 'tess_pld_single_transit' (requires at least {{ \"target\": \"TIC ...\" }}): {e}"
+                        ),
+                    )
+                })?;
+                render_tess_pld_single_transit_script(&req).map_err(|e| (-32602, e.to_string()))?
+            }
+            other => {
+                return Err((
+                    -32602,
+                    format!(
+                        "unknown sandbox template '{other}' (supported: tess_pld_single_transit)"
+                    ),
+                ))
+            }
+        }
+    } else {
+        args["script"]
+            .as_str()
+            .ok_or_else(|| {
+                (
+                    -32602,
+                    "either 'script' (string) or 'template' ('tess_pld_single_transit') is required"
+                        .to_string(),
+                )
+            })?
+            .to_string()
+    };
+
     let mut cfg = SandboxConfig {
         data_dir: Some(ctx.data_dir.clone()),
         ..Default::default()
@@ -473,7 +516,7 @@ async fn tool_run_sandbox_script(
         cfg.timeout_secs = t.clamp(1, 120);
     }
 
-    match run_python_script(&cfg, script).await {
+    match run_python_script(&cfg, &script).await {
         Ok(out) => {
             let summary = format!(
                 "Sandbox exited with code {} in {}ms",
@@ -667,11 +710,19 @@ async fn tool_inspect_fink_object(
     )
     .map_err(|e| (-32603, e.to_string()))?;
 
-    let triage = score_cutout_pair(&cutout.science, &cutout.reference, &TriagePolicy::default())
+    let triage = score_difference_cutout(&cutout.difference, &TriagePolicy::default(), Some(8))
         .map_err(|e| (-32603, e.to_string()))?;
 
+    let coord = cutout.meta.as_ref().and_then(|m| m.coord);
+    let epoch = cutout
+        .meta
+        .as_ref()
+        .and_then(|m| m.latest_jd)
+        .map(Epoch::from_jd)
+        .unwrap_or_else(Epoch::now);
+
     let summary = format!(
-        "Fetched live Fink cutouts for {} ({}x{}), rendered triplet to {} (triage SNR={:.2}, cosmic_ray={})",
+        "Fetched live Fink cutouts for {} ({}x{}), rendered triplet to {} (PSF-diff ROI SNR={:.2}, cosmic_ray={})",
         object_id,
         cutout.science.width,
         cutout.science.height,
@@ -687,19 +738,22 @@ async fn tool_inspect_fink_object(
             "rubin_fink",
             DomainTag::OpticalTransient,
             SignalModality::Image2d,
-            Epoch::now(),
+            epoch,
             triage.score.clone(),
             format!(
-                "Fink live triplet {} (triage SNR={:.2}, sharpness={:.2}, cosmic_ray={})",
+                "Fink live triplet {} (diff-ROI SNR={:.2}, sharpness={:.2}, cosmic_ray={})",
                 object_id, triage.peak_snr, triage.sharpness_ratio, triage.likely_cosmic_ray
             ),
-        );
+        )
+        .with_coord(coord);
         pkt.artifact_paths = vec![meta.path.clone()];
         pkt.metrics = json!({
+            "triage_source": "upstream_difference_roi",
             "triage_peak_snr": triage.peak_snr,
             "difference_peak_snr": meta.difference_peak_snr,
             "sharpness_ratio": triage.sharpness_ratio,
             "likely_cosmic_ray": triage.likely_cosmic_ray,
+            "object_meta": cutout.meta,
         });
         store.upsert(&pkt).map_err(|e| (-32603, e.to_string()))?;
     }
@@ -709,11 +763,19 @@ async fn tool_inspect_fink_object(
     } else {
         None
     };
-    let mut next_actions = vec![NextAction::new(
+    let mut next_actions = Vec::new();
+    if let Some(c) = coord {
+        next_actions.push(NextAction::new(
+            "astro_crossmatch_all",
+            json!({ "ra_deg": c.ra_deg, "dec_deg": c.dec_deg, "radius_arcsec": 15.0 }),
+            format!("Cross-match {object_id} against SIMBAD, Gaia DR3, and NED (redshift z)."),
+        ));
+    }
+    next_actions.push(NextAction::new(
         "astro_poll_candidates",
         json!({ "source": "rubin_fink", "limit": 5 }),
         "Review persisted Fink transient candidates in the local triage queue.",
-    )];
+    ));
     if !inline_image {
         next_actions.push(NextAction::new(
             "astro_inspect_fink_object",
@@ -726,10 +788,12 @@ async fn tool_inspect_fink_object(
         summary,
         json!({
             "object_id": object_id,
+            "coord": coord,
+            "object_meta": cutout.meta,
             "persisted": persist,
             "triplet": meta,
             "triage": triage,
-            "snr_note": "triage.peak_snr computes Science-Reference residual SNR via robust MAD; triplet.difference_peak_snr measures the upstream Fink Difference stamp directly."
+            "snr_note": "triage.peak_snr scores Fink's upstream PSF-matched Difference stamp inside an r=8px central target ROI using full-stamp robust MAD sigma (preventing edge field-star residuals from hijacking the transient)."
         }),
         next_actions,
     );
@@ -827,32 +891,40 @@ async fn tool_mine_cutouts(args: &Value, ctx: &AstroMcpContext) -> Result<Value,
     let size_px = args["size_px"].as_u64().unwrap_or(96).clamp(32, 256) as u32;
     let render_top = args["render_top"].as_u64().unwrap_or(3).min(10) as usize;
     let persist = args["persist"].as_bool().unwrap_or(true);
+    let survey = ArchivalCutoutSurvey::parse_str(args["survey"].as_str().unwrap_or("auto"))
+        .map_err(|e| (-32602, e.to_string()))?;
 
-    let fetcher = DesiCutoutFetcher::new(ctx.http.clone(), "ls-dr10");
-    let (fetched, diagnostics) = fetcher.fetch_fits_batch(&targets, size_px, 0.262).await;
+    let (fetched, diagnostics) =
+        fetch_archival_fits_batch(&ctx.http, &targets, size_px, 0.262, survey).await;
     if fetched.is_empty() {
         let first = diagnostics.first().cloned().unwrap_or(HonestDiagnostic {
-            upstream: "desi_legacy_cutout".into(),
+            upstream: "archival_cutout_miner".into(),
             http_status: None,
-            root_cause: "no DESI cutouts could be fetched".into(),
+            root_cause: "no archival cutouts could be fetched from DESI Legacy or Pan-STARRS PS1"
+                .into(),
             retry_after_secs: Some(30),
             fallback_hint: None,
         });
         let env = AuxResponse::blocked(
-            "Archival cutout mining blocked: no DESI cutouts fetched",
-            json!({ "requested": targets.len(), "fetched": 0 }),
+            "Archival cutout mining blocked: no cutouts fetched",
+            json!({ "requested": targets.len(), "fetched": 0, "survey": survey.as_str() }),
             first,
             Vec::new(),
         );
         return Ok(serde_json::to_value(env).unwrap_or_default());
     }
 
+    let survey_by_id: std::collections::BTreeMap<String, String> = fetched
+        .iter()
+        .map(|f| (f.label.clone(), f.survey.clone()))
+        .collect();
+
     let samples: Vec<CutoutSample> = fetched
         .iter()
-        .map(|(label, coord, fits)| CutoutSample {
-            id: label.clone(),
-            coord: Some(*coord),
-            image: fits.image.clone(),
+        .map(|item| CutoutSample {
+            id: item.label.clone(),
+            coord: Some(item.coord),
+            image: item.fits.image.clone(),
         })
         .collect();
 
@@ -889,15 +961,29 @@ async fn tool_mine_cutouts(args: &Value, ctx: &AstroMcpContext) -> Result<Value,
             }
         }
         if let Some(st) = &store {
+            let src_survey = survey_by_id
+                .get(&item.id)
+                .map(String::as_str)
+                .unwrap_or("desi_dr10");
+            let source_key = if src_survey == "panstarrs_ps1" {
+                "panstarrs_ps1_miner"
+            } else {
+                "desi_legacy_miner"
+            };
+            let survey_tag = if src_survey == "panstarrs_ps1" {
+                "PS1"
+            } else {
+                "DESI"
+            };
             let mut pkt = CandidatePacket::new(
                 item.id.clone(),
-                "desi_legacy_miner",
+                source_key,
                 DomainTag::ArchivalCutoutAnomaly,
                 SignalModality::Image2d,
                 Epoch::now(),
                 item.score.clone(),
                 format!(
-                    "DESI cutout {} (A={:.2}, G={:.2}, e={:.2}, dist={:.3}, flags={:?})",
+                    "{survey_tag} cutout {} (A={:.2}, G={:.2}, e={:.2}, dist={:.3}, flags={:?})",
                     item.id,
                     item.morphology.asymmetry,
                     item.morphology.gini,
@@ -908,7 +994,11 @@ async fn tool_mine_cutouts(args: &Value, ctx: &AstroMcpContext) -> Result<Value,
             )
             .with_coord(item.coord);
             pkt.artifact_paths = artifact_paths;
-            pkt.metrics = serde_json::to_value(&item.morphology).unwrap_or_default();
+            let mut metrics_val = serde_json::to_value(&item.morphology).unwrap_or_default();
+            if let Some(obj) = metrics_val.as_object_mut() {
+                obj.insert("survey".to_string(), Value::String(src_survey.to_string()));
+            }
+            pkt.metrics = metrics_val;
             st.upsert(&pkt).map_err(|e| (-32603, e.to_string()))?;
         }
     }
@@ -920,7 +1010,7 @@ async fn tool_mine_cutouts(args: &Value, ctx: &AstroMcpContext) -> Result<Value,
                 "astro_crossmatch_all",
                 json!({ "ra_deg": coord.ra_deg, "dec_deg": coord.dec_deg, "radius_arcsec": 15.0 }),
                 format!(
-                    "Cross-match top archival morphology outlier {} against SIMBAD & Gaia DR3.",
+                    "Cross-match top archival morphology outlier {} against SIMBAD, Gaia DR3, and NED.",
                     top.id
                 ),
             ));
@@ -928,14 +1018,17 @@ async fn tool_mine_cutouts(args: &Value, ctx: &AstroMcpContext) -> Result<Value,
     }
 
     let summary = format!(
-        "Mined {}/{} DESI Legacy cutouts via '{}' (top outlier: {}, surprise={:.3})",
+        "Mined {}/{} archival cutouts (survey={}) via '{}' (top outlier: {}, surprise={:.3})",
         fetched.len(),
         targets.len(),
+        survey.as_str(),
         selection.active_backend,
         ranked.first().map(|r| r.id.as_str()).unwrap_or("none"),
         ranked.first().map(|r| r.score.surprise).unwrap_or(0.0)
     );
     let data = json!({
+        "survey": survey.as_str(),
+        "survey_provenance": survey_by_id,
         "embedder": selection,
         "mined": ranked,
         "rendered_artifacts": rendered_paths,

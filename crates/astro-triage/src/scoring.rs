@@ -206,6 +206,22 @@ pub fn score_cutout_pair(
     policy: &TriagePolicy,
 ) -> anyhow::Result<CutoutTriageResult> {
     let diff = science.difference(reference)?;
+    score_difference_cutout(&diff, policy, None)
+}
+
+/// Score a pre-subtracted / PSF-matched difference cutout (such as Fink/ZTF's upstream
+/// `Difference` stamp) while rejecting ultra-sharp single-pixel cosmic-ray spikes.
+///
+/// Background `median` and robust `MAD sigma` are always estimated across the **entire**
+/// cutout so noise statistics stay unbiased. When `center_roi_radius` is `Some(r)`, peak
+/// detection is restricted to `[cx - r ..= cx + r, cy - r ..= cy + r]` around the stamp
+/// center (falling back to the full stamp if the ROI has no valid finite pixels) so bright
+/// off-center field-star subtraction residuals cannot hijack a centered transient.
+pub fn score_difference_cutout(
+    diff: &Image2D,
+    policy: &TriagePolicy,
+    center_roi_radius: Option<usize>,
+) -> anyhow::Result<CutoutTriageResult> {
     let vals = diff.finite_valid_values();
     anyhow::ensure!(
         !vals.is_empty(),
@@ -219,10 +235,18 @@ pub fn score_cutout_pair(
     devs.sort_by(|a, b| a.total_cmp(b));
     let sigma = (percentile_sorted(&devs, 50.0) * 1.4826).max(1e-9);
 
-    let mut peak_x = 0usize;
-    let mut peak_y = 0usize;
-    let mut peak_val = 0.0_f64;
-    let mut peak_abs = -1.0_f64;
+    let cx = diff.width / 2;
+    let cy = diff.height / 2;
+
+    let mut full_peak_x = 0usize;
+    let mut full_peak_y = 0usize;
+    let mut full_peak_val = 0.0_f64;
+    let mut full_peak_abs = -1.0_f64;
+
+    let mut roi_peak_x = 0usize;
+    let mut roi_peak_y = 0usize;
+    let mut roi_peak_val = 0.0_f64;
+    let mut roi_peak_abs = -1.0_f64;
 
     for y in 0..diff.height {
         for x in 0..diff.width {
@@ -233,14 +257,43 @@ pub fn score_cutout_pair(
                 continue;
             }
             let dev = (v - median).abs();
-            if dev > peak_abs {
-                peak_abs = dev;
-                peak_val = v;
-                peak_x = x;
-                peak_y = y;
+            if dev > full_peak_abs {
+                full_peak_abs = dev;
+                full_peak_val = v;
+                full_peak_x = x;
+                full_peak_y = y;
+            }
+            if let Some(r) = center_roi_radius {
+                if x.abs_diff(cx) <= r && y.abs_diff(cy) <= r && dev > roi_peak_abs {
+                    roi_peak_abs = dev;
+                    roi_peak_val = v;
+                    roi_peak_x = x;
+                    roi_peak_y = y;
+                }
             }
         }
     }
+
+    let (peak_x, peak_y, peak_val, peak_abs, off_center_suppressed) =
+        if center_roi_radius.is_some() && roi_peak_abs >= 0.0 {
+            let suppressed = full_peak_abs > roi_peak_abs * 1.05
+                && (full_peak_x != roi_peak_x || full_peak_y != roi_peak_y);
+            (
+                roi_peak_x,
+                roi_peak_y,
+                roi_peak_val,
+                roi_peak_abs,
+                suppressed,
+            )
+        } else {
+            (
+                full_peak_x,
+                full_peak_y,
+                full_peak_val,
+                full_peak_abs,
+                false,
+            )
+        };
 
     let peak_snr = peak_abs / sigma;
 
@@ -277,6 +330,12 @@ pub fn score_cutout_pair(
         flags.push("likely_cosmic_ray_spike".to_string());
     } else {
         flags.push("psf_consistent_profile".to_string());
+    }
+    if center_roi_radius.is_some() {
+        flags.push("center_roi_triage".to_string());
+    }
+    if off_center_suppressed {
+        flags.push("off_center_residual_suppressed".to_string());
     }
 
     let raw_surprise = ((peak_snr - policy.min_cutout_snr + 2.0) / 12.0)
@@ -381,5 +440,42 @@ mod tests {
         let cr_res = score_cutout_pair(&sci_cr, &reference, &TriagePolicy::default()).unwrap();
         assert!(cr_res.likely_cosmic_ray);
         assert!(!cr_res.passes_threshold);
+    }
+
+    #[test]
+    fn center_roi_prevents_off_center_edge_residual_from_hijacking_transient() {
+        let sz = 63usize;
+        let mut diff_px: Vec<f64> = (0..(sz * sz))
+            .map(|i| ((i as f64 * 1.9).sin()) * 3.0)
+            .collect();
+
+        // Centered real positive PSF transient at (31, 31)
+        for y in 0..sz {
+            for x in 0..sz {
+                let r2 = (x as f64 - 31.0).powi(2) + (y as f64 - 31.0).powi(2);
+                diff_px[y * sz + x] += 60.0 * (-r2 / 4.5).exp();
+            }
+        }
+        // Brighter negative subtraction residual near edge (25, 8) — mirrors ZTF26acmhzqn field truth
+        for y in 0..sz {
+            for x in 0..sz {
+                let r2 = (x as f64 - 25.0).powi(2) + (y as f64 - 8.0).powi(2);
+                diff_px[y * sz + x] -= 150.0 * (-r2 / 3.0).exp();
+            }
+        }
+
+        let diff = Image2D::new(sz, sz, diff_px).unwrap();
+        let full = score_difference_cutout(&diff, &TriagePolicy::default(), None).unwrap();
+        assert_eq!((full.peak_x, full.peak_y), (25, 8));
+        assert!(full.peak_value < 0.0);
+
+        let roi = score_difference_cutout(&diff, &TriagePolicy::default(), Some(8)).unwrap();
+        assert_eq!((roi.peak_x, roi.peak_y), (31, 31));
+        assert!(roi.peak_value > 50.0);
+        assert!(!roi.likely_cosmic_ray);
+        assert!(roi
+            .score
+            .flags
+            .contains(&"off_center_residual_suppressed".to_string()));
     }
 }

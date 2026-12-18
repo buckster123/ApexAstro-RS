@@ -17,7 +17,7 @@ pub use onnx::{
 };
 pub use policy::{PolicyStore, TriagePolicy};
 pub use scoring::{
-    score_cutout_pair, score_timeseries, CutoutTriageResult, SingleTransitDip,
-    TimeSeriesTriageResult,
+    score_cutout_pair, score_difference_cutout, score_timeseries, CutoutTriageResult,
+    SingleTransitDip, TimeSeriesTriageResult,
 };
 pub use waterfall::{score_waterfall, WaterfallTriageResult};
