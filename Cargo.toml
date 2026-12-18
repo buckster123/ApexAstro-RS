@@ -13,6 +13,7 @@ members = [
     "crates/astro-sandbox",
     "crates/astro-mcp",
     "crates/astro-cli",
+    "crates/astro-hud",
 ]
 resolver = "2"
 
@@ -62,6 +63,11 @@ dirs-next = "2"
 # Logging
 tracing            = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Optional GPU Mission HUD (`astro-hud` only; never pulled by headless CLI/MCP crates)
+bytemuck = { version = "1", features = ["derive"] }
+eframe   = { version = "0.33", default-features = false, features = ["default_fonts", "wgpu"] }
+wgpu     = "27"
 
 # Testing
 tempfile = "3"

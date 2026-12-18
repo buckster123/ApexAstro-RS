@@ -208,6 +208,7 @@ async fn route(
             .await
             .map(ToolReply::json),
         "astro_correlate_seismo" => tool_correlate_seismo(args, &ctx).await.map(ToolReply::json),
+        "astro_hud_control" => tool_hud_control(args).await.map(ToolReply::json),
         other => Err((-32601, format!("unknown tool: {other}"))),
     }
 }
@@ -1668,6 +1669,141 @@ async fn tool_correlate_seismo(
     Ok(serde_json::to_value(env).unwrap_or_default())
 }
 
+async fn tool_hud_control(args: &Value) -> Result<Value, (i32, String)> {
+    let action = args["action"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (-32602, "action (string) is required".to_string()))?;
+    let port = args["port"]
+        .as_u64()
+        .map(|p| p.clamp(1024, 65535) as u16)
+        .or_else(|| {
+            std::env::var("ASTRO_HUD_PORT")
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+        })
+        .unwrap_or(7420);
+
+    // Strictly loopback-only client; never relaxes AstroHttpClient's external HTTPS allowlist.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| (-32603, e.to_string()))?;
+
+    let offline_diag = |cause: String| HonestDiagnostic {
+        upstream: format!("astro_hud_loopback_127.0.0.1:{port}"),
+        http_status: None,
+        root_cause: cause,
+        retry_after_secs: Some(3),
+        fallback_hint: Some(
+            "Launch the native GPU HUD with `astro-hud` (or `astro-hud --compact`) and retry."
+                .into(),
+        ),
+    };
+
+    if action == "get_state" {
+        let url = format!("http://127.0.0.1:{port}/state");
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let state: Value = resp.json().await.unwrap_or_default();
+                let env = AuxResponse::ok(
+                    format!("Fetched live astro-hud state from 127.0.0.1:{port}"),
+                    state,
+                    Vec::new(),
+                );
+                return Ok(serde_json::to_value(env).unwrap_or_default());
+            }
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let diag = HonestDiagnostic {
+                    upstream: format!("astro_hud_loopback_127.0.0.1:{port}"),
+                    http_status: Some(status),
+                    root_cause: format!("astro-hud returned HTTP {status}"),
+                    retry_after_secs: None,
+                    fallback_hint: None,
+                };
+                let env = AuxResponse::blocked(
+                    format!("astro-hud bridge returned HTTP {status}"),
+                    json!({ "port": port }),
+                    diag,
+                    Vec::new(),
+                );
+                return Ok(serde_json::to_value(env).unwrap_or_default());
+            }
+            Err(e) => {
+                let env = AuxResponse::blocked(
+                    format!("astro-hud not reachable on 127.0.0.1:{port}"),
+                    json!({ "port": port, "running": false }),
+                    offline_diag(format!("connection failed: {e}")),
+                    Vec::new(),
+                );
+                return Ok(serde_json::to_value(env).unwrap_or_default());
+            }
+        }
+    }
+
+    // Map `action` -> `HudControlCommand` JSON payload with `op = action`
+    let mut cmd_map = args.as_object().cloned().unwrap_or_default();
+    cmd_map.remove("action");
+    cmd_map.remove("port");
+    cmd_map.insert("op".to_string(), Value::String(action.to_string()));
+    let payload = Value::Object(cmd_map);
+
+    let url = format!("http://127.0.0.1:{port}/command");
+    match client.post(&url).json(&payload).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or_default();
+            if status.is_success() {
+                let env = AuxResponse::ok(
+                    format!("Dispatched HUD command '{action}' to 127.0.0.1:{port}"),
+                    body,
+                    vec![NextAction::new(
+                        "astro_hud_control",
+                        json!({ "action": "get_state", "port": port }),
+                        "Read back updated live HUD state and human notes.",
+                    )],
+                );
+                Ok(serde_json::to_value(env).unwrap_or_default())
+            } else {
+                let diag = HonestDiagnostic {
+                    upstream: format!("astro_hud_loopback_127.0.0.1:{port}"),
+                    http_status: Some(status.as_u16()),
+                    root_cause: body["error"]
+                        .as_str()
+                        .unwrap_or("HUD command rejected")
+                        .to_string(),
+                    retry_after_secs: None,
+                    fallback_hint: Some(
+                        "Verify required arguments for the chosen HUD action.".into(),
+                    ),
+                };
+                let env = AuxResponse::blocked(
+                    format!(
+                        "astro-hud rejected command '{action}' (HTTP {})",
+                        status.as_u16()
+                    ),
+                    body,
+                    diag,
+                    Vec::new(),
+                );
+                Ok(serde_json::to_value(env).unwrap_or_default())
+            }
+        }
+        Err(e) => {
+            let env = AuxResponse::blocked(
+                format!("astro-hud not reachable on 127.0.0.1:{port}"),
+                json!({ "port": port, "running": false }),
+                offline_diag(format!("connection failed: {e}")),
+                Vec::new(),
+            );
+            Ok(serde_json::to_value(env).unwrap_or_default())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1684,7 +1820,7 @@ mod tests {
         assert!(ping["result"].is_object());
 
         let list = tools_list(&json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}));
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 16);
 
         let dir = tempdir().unwrap();
         let ctx = Arc::new(AstroMcpContext::with_data_dir(dir.path().to_path_buf()).unwrap());

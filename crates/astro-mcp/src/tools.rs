@@ -256,5 +256,55 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "astro_hud_control",
+            "description": "Two-way live control bridge to the native GPU `astro-hud` window (`127.0.0.1:7420`): read the user's live HUD state & pinned notes (`get_state`), or push sky plates, banners, tab switches, compact/console mode toggles, Nordic station changes, live Fink/TESS actions, and auto-watch schedules in real time.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "get_state",
+                            "focus_tab",
+                            "set_mode",
+                            "pin_image",
+                            "post_banner",
+                            "clear_banner",
+                            "refresh_now",
+                            "set_station",
+                            "inspect_fink",
+                            "hunt_tess",
+                            "crossmatch",
+                            "schedule_watch"
+                        ]
+                    },
+                    "port": { "type": "integer", "default": 7420, "description": "Loopback HUD bridge port (default 7420)" },
+                    "tab": { "type": "string", "description": "Target tab for focus_tab (helio|dsn|sky_plate|tess|watch)" },
+                    "compact": { "type": "boolean" },
+                    "always_on_top": { "type": "boolean" },
+                    "opacity": { "type": "number", "minimum": 0.35, "maximum": 1.0 },
+                    "shader_enabled": { "type": "boolean" },
+                    "path": { "type": "string", "description": "Absolute PNG path for pin_image" },
+                    "title": { "type": "string" },
+                    "subtitle": { "type": "string" },
+                    "level": { "type": "string", "enum": ["info", "watch", "alert"] },
+                    "message": { "type": "string" },
+                    "target": { "type": "string", "description": "Refresh target (all|space_weather|dsn|seismo|queue)" },
+                    "station": { "type": "string", "enum": ["ABK", "SOD", "NUR", "LER"] },
+                    "object_id": { "type": "string" },
+                    "tic_id": { "type": "string" },
+                    "sector": { "type": "integer" },
+                    "bin_minutes": { "type": "number" },
+                    "ra_deg": { "type": "number" },
+                    "dec_deg": { "type": "number" },
+                    "radius_arcsec": { "type": "number" },
+                    "space_weather_secs": { "type": "integer" },
+                    "dsn_secs": { "type": "integer" },
+                    "seismo_secs": { "type": "integer" }
+                }
+            }
+        }),
     ]
 }
