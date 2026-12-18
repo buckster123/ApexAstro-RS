@@ -6,6 +6,7 @@ pub mod aux;
 pub mod colony;
 pub mod digest;
 pub mod fits;
+pub mod miniseed;
 pub mod primitives;
 pub mod store;
 pub mod tier;

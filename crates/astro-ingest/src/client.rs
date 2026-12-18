@@ -35,6 +35,10 @@ pub const DEFAULT_ALLOWED_HOSTS: &[&str] = &[
     "imag-data.bgs.ac.uk",
     "eyes.nasa.gov",
     "network.satnogs.org",
+    "service.earthscope.org",
+    "geofon.gfz-potsdam.de",
+    "earthquake.usgs.gov",
+    "eida.geo.uib.no",
 ];
 
 /// Outbound HTTP client enforcing HTTPS-only + host allowlist + honest diagnostics.

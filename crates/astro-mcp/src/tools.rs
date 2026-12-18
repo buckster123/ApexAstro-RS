@@ -235,5 +235,26 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "astro_correlate_seismo",
+            "description": "Open Seismology & Infrasound Bolide Correlator (Phase 5E): queries live FDSN seismic/explosion event catalogs (GEOFON + USGS) and/or fetches and decodes live FDSN miniSEED waveforms (EarthScope / UIB Norway EIDA / GEOFON, default Kongsberg Norway IU.KONO.00.BHZ) in pure Rust with STA/LTA shockwave detection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_events": { "type": "boolean", "default": true },
+                    "include_waveform": { "type": "boolean", "default": true },
+                    "nordic_only": { "type": "boolean", "default": true, "description": "Restrict event query to Fennoscandia/Nordic bounding box (55-72N, 0-32E); false queries global" },
+                    "min_magnitude": { "type": "number", "default": 2.5 },
+                    "event_limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 5 },
+                    "network": { "type": "string", "default": "IU" },
+                    "station": { "type": "string", "default": "KONO" },
+                    "location": { "type": "string", "default": "00" },
+                    "channel": { "type": "string", "default": "BHZ" },
+                    "start_utc": { "type": "string", "description": "Optional ISO-8601 UTC start time for bolide/event window (defaults to 15 min ago)" },
+                    "duration_secs": { "type": "integer", "minimum": 15, "maximum": 300, "default": 60 },
+                    "persist": { "type": "boolean", "default": true }
+                }
+            }
+        }),
     ]
 }
