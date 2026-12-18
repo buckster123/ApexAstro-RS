@@ -4,6 +4,7 @@
 pub mod app;
 pub mod bridge;
 pub mod chat;
+pub mod markdown;
 pub mod shader_widget;
 pub mod state;
 pub mod worker;
