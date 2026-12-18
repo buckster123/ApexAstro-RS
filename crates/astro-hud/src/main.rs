@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use astro_hud::{
-    run_hud_native, spawn_hud_worker, spawn_loopback_bridge, HudLaunchConfig, HudSnapshot,
+    run_hud_native, spawn_chat_worker, spawn_hud_worker, spawn_loopback_bridge, HudLaunchConfig,
+    HudSnapshot,
 };
 use clap::Parser;
 use tokio::sync::mpsc;
@@ -38,8 +39,12 @@ struct HudCli {
     station: String,
 
     /// Initial background opacity (0.35 .. 1.0)
-    #[arg(long, default_value_t = 0.90)]
+    #[arg(long, default_value_t = 0.92)]
     opacity: f32,
+
+    /// Initial UI zoom factor (0.85 .. 1.50; default 1.05 for comfortable readability)
+    #[arg(long, default_value_t = 1.05)]
+    scale: f32,
 
     /// Disable the 60fps WGSL GPU shader (use zero-GPU pure-egui vector fallback)
     #[arg(long, default_value_t = false)]
@@ -66,16 +71,19 @@ fn main() -> Result<()> {
         compact_mode: cli.compact,
         always_on_top: !cli.no_top,
         opacity: cli.opacity.clamp(0.35, 1.0),
+        ui_scale: cli.scale.clamp(0.85, 1.50),
         shader_enabled: !cli.no_shader,
         nordic_station: cli.station.trim().to_ascii_uppercase(),
         ..Default::default()
     }));
 
     let (action_tx, action_rx) = mpsc::channel(64);
+    let (chat_tx, chat_rx) = mpsc::channel(32);
+    let workspace_dir = std::env::current_dir().unwrap_or_else(|_| data_dir.clone());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .worker_threads(2)
+        .worker_threads(3)
         .build()?;
 
     let bound_port = rt.block_on(async {
@@ -87,6 +95,7 @@ fn main() -> Result<()> {
             action_rx,
             action_tx.clone(),
         );
+        spawn_chat_worker(workspace_dir, addr.port(), Arc::clone(&snapshot), chat_rx);
         Ok::<u16, anyhow::Error>(addr.port())
     })?;
 
@@ -99,5 +108,5 @@ fn main() -> Result<()> {
         title: "ApexAstro-RS Mission HUD".into(),
     };
 
-    run_hud_native(snapshot, action_tx, config)
+    run_hud_native(snapshot, action_tx, chat_tx, config)
 }

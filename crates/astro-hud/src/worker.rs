@@ -156,7 +156,13 @@ async fn handle_control_command(
 ) {
     match cmd {
         HudControlCommand::FocusTab { tab } => {
-            if let Some(parsed) = HudTab::parse_str(&tab) {
+            if tab.trim().eq_ignore_ascii_case("chat") || tab.trim().eq_ignore_ascii_case("castor")
+            {
+                let mut g = snapshot.lock().unwrap();
+                g.compact_mode = false;
+                g.chat_open = true;
+                g.push_log("Agent opened CASTOR Comms drawer");
+            } else if let Some(parsed) = HudTab::parse_str(&tab) {
                 let mut g = snapshot.lock().unwrap();
                 g.active_tab = parsed;
                 g.compact_mode = false;
@@ -168,6 +174,8 @@ async fn handle_control_command(
             always_on_top,
             opacity,
             shader_enabled,
+            chat_open,
+            ui_scale,
         } => {
             let mut g = snapshot.lock().unwrap();
             if let Some(c) = compact {
@@ -181,6 +189,12 @@ async fn handle_control_command(
             }
             if let Some(s) = shader_enabled {
                 g.shader_enabled = s;
+            }
+            if let Some(co) = chat_open {
+                g.chat_open = co;
+            }
+            if let Some(sc) = ui_scale {
+                g.ui_scale = sc.clamp(0.85, 1.50);
             }
             g.push_log("Agent updated HUD display mode/settings");
         }

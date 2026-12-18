@@ -62,7 +62,7 @@ Tracking our progress from initial scaffold to autonomous, self-evolving cosmic 
 
 ---
 
-## Phase 6 — Native GPU Mission HUD (`astro-hud`), Two-Way Agent Bridge & ACP Chat 🚧 In Progress
+## Phase 6 — Native GPU Mission HUD (`astro-hud`), Two-Way Agent Bridge & ACP Chat ✅ Complete
 - [x] **Slice H1 — SolarHam GPU Floating Widget & Mission Control Console (`crates/astro-hud`):** Frameless draggable always-on-top `eframe`/`wgpu` HUD with live 60fps WGSL Heliosphere/Aurora shader (`heliosphere.wgsl`) + zero-GPU vector fallback, 5 live telemetry tabs (Space Weather & Nordic Mag, NASA DSN & SatNOGS, GPU Sky Plate Inspector, Pure-Rust TESS Hunter, Auto-Watch & Co-Op Notes).
 - [x] **Slice H2 — Two-Way Loopback Agent ↔ HUD Bridge (`127.0.0.1:7420`, `astro_hud_control` MCP tool #16):** Live `GET /state` & `POST /command` allowing autonomous agents to push sky plates, banners, tab switches, watch schedules, and read human notes in real time.
-- [ ] **Slice H3 — Onboard Astronomer Chat Drawer (`agy acp` native piggyback + Gemini REST API fallback).**
+- [x] **Slice H3 — Onboard CASTOR Astronomer Chat Drawer & Mk1.1 Readability Polish:** Collapsible right-hand CASTOR Comms drawer piggybacking on Antigravity CLI (`agy acp --disable-telemetry`, ACP v1 stdio JSON-RPC with full 16-tool `apex-astro` MCP access) plus direct Gemini REST API fallback (`GEMINI_API_KEY`), zero-tofu ASCII/styled controls (coral-red `[X]` close button, painted LEDs), crisp system-sans readable typography + live `A- / A+` UI zoom (`0.85×–1.50×`), and `./install.sh --with-hud`.

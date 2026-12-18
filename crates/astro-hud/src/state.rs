@@ -9,6 +9,8 @@ use astro_triage::TimeSeriesTriageResult;
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 
+use crate::chat::{ChatBackend, ChatMessage};
+
 /// Active tab inside the Mission Control Console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -99,7 +101,15 @@ pub struct HudSnapshot {
     pub compact_mode: bool,
     pub always_on_top: bool,
     pub opacity: f32,
+    pub ui_scale: f32,
     pub shader_enabled: bool,
+    pub chat_open: bool,
+    pub chat_backend: ChatBackend,
+    pub agy_available: bool,
+    pub gemini_key_available: bool,
+    pub chat_busy: bool,
+    pub chat_status: Option<String>,
+    pub chat_messages: Vec<ChatMessage>,
     pub nordic_station: String,
     pub watch: WatchSchedule,
     pub busy_status: Option<String>,
@@ -125,8 +135,16 @@ impl Default for HudSnapshot {
             active_tab: HudTab::Helio,
             compact_mode: false,
             always_on_top: true,
-            opacity: 0.90,
+            opacity: 0.92,
+            ui_scale: 1.05,
             shader_enabled: true,
+            chat_open: true,
+            chat_backend: ChatBackend::AgyAcp,
+            agy_available: false,
+            gemini_key_available: false,
+            chat_busy: false,
+            chat_status: None,
+            chat_messages: Vec::new(),
             nordic_station: "ABK".to_string(),
             watch: WatchSchedule::default(),
             busy_status: Some("Booting live telemetry feeds...".into()),
@@ -200,7 +218,13 @@ impl HudSnapshot {
             compact_mode: self.compact_mode,
             always_on_top: self.always_on_top,
             opacity: self.opacity,
+            ui_scale: self.ui_scale,
             shader_enabled: self.shader_enabled,
+            chat_open: self.chat_open,
+            chat_backend: self.chat_backend,
+            agy_available: self.agy_available,
+            gemini_key_available: self.gemini_key_available,
+            chat_busy: self.chat_busy,
             nordic_station: self.nordic_station.clone(),
             watch: self.watch.clone(),
             busy_status: self.busy_status.clone(),
@@ -224,7 +248,13 @@ pub struct HudPublicState {
     pub compact_mode: bool,
     pub always_on_top: bool,
     pub opacity: f32,
+    pub ui_scale: f32,
     pub shader_enabled: bool,
+    pub chat_open: bool,
+    pub chat_backend: ChatBackend,
+    pub agy_available: bool,
+    pub gemini_key_available: bool,
+    pub chat_busy: bool,
     pub nordic_station: String,
     pub watch: WatchSchedule,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -258,6 +288,8 @@ pub enum HudControlCommand {
         always_on_top: Option<bool>,
         opacity: Option<f32>,
         shader_enabled: Option<bool>,
+        chat_open: Option<bool>,
+        ui_scale: Option<f32>,
     },
     PinImage {
         path: String,
