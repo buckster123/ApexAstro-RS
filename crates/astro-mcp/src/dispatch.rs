@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use astro_core::fits::read_fits_2d;
+use astro_core::fits::{bin_timeseries, read_fits_2d};
 use astro_core::{
     build_morning_digest, dedupe_latest_by_source, export_candidates_jsonl,
     policy_to_cerebro_procedure, render_cutout_png, render_triplet_png, render_waterfall_png,
@@ -12,8 +12,8 @@ use astro_core::{
 };
 use astro_ingest::{
     assess_taurid_swarm, crossmatch_all, fetch_archival_fits_batch, ArchivalCutoutSurvey,
-    FinkTransientConnector, MpcNeocpConnector, NoveltyVerdict, SpaceWeatherConnector,
-    SpacecraftTelemetryConnector,
+    FinkTransientConnector, MastTessConnector, MpcNeocpConnector, NoveltyVerdict,
+    SpaceWeatherConnector, SpacecraftTelemetryConnector,
 };
 use astro_sandbox::{
     render_tess_pld_single_transit_script, run_python_script, SandboxConfig, TessPldRequest,
@@ -202,6 +202,9 @@ async fn route(
         "astro_inspect_waterfall" => tool_inspect_waterfall(args, &ctx),
         "astro_space_weather" => tool_space_weather(args, &ctx).await.map(ToolReply::json),
         "astro_spacecraft_telemetry" => tool_spacecraft_telemetry(args, &ctx)
+            .await
+            .map(ToolReply::json),
+        "astro_hunt_tess_lightcurve" => tool_hunt_tess_lightcurve(args, &ctx)
             .await
             .map(ToolReply::json),
         other => Err((-32601, format!("unknown tool: {other}"))),
@@ -1395,6 +1398,123 @@ async fn tool_spacecraft_telemetry(
     Ok(serde_json::to_value(env).unwrap_or_default())
 }
 
+async fn tool_hunt_tess_lightcurve(
+    args: &Value,
+    ctx: &AstroMcpContext,
+) -> Result<Value, (i32, String)> {
+    let tic_id = args["tic_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (-32602, "tic_id (string) is required".to_string()))?;
+    let sector = args["sector"].as_u64().map(|v| v as u32);
+    let bin_minutes = args["bin_minutes"].as_f64().unwrap_or(15.0);
+    let persist = args["persist"].as_bool().unwrap_or(true);
+
+    let policy = args["policy_name"]
+        .as_str()
+        .and_then(|name| PolicyStore::new(ctx.policies_dir()).load(name).ok())
+        .unwrap_or_default();
+
+    let connector = MastTessConnector::new(ctx.http.clone());
+    let (product, raw_lc) = match connector.fetch_tess_lightcurve(tic_id, sector).await {
+        Ok(res) => res,
+        Err(diag) => {
+            let env = AuxResponse::blocked(
+                format!(
+                    "Failed fetching MAST TESS light curve for {tic_id}: {}",
+                    diag.root_cause
+                ),
+                json!({ "tic_id": tic_id, "sector": sector }),
+                diag,
+                Vec::new(),
+            );
+            return Ok(serde_json::to_value(env).unwrap_or_default());
+        }
+    };
+
+    let n_raw_cadences = raw_lc.timestamps.len();
+    let series = if bin_minutes.is_finite() && bin_minutes > 0.0 {
+        bin_timeseries(&raw_lc, bin_minutes).map_err(|e| (-32603, e.to_string()))?
+    } else {
+        raw_lc
+    };
+
+    let triage = score_timeseries(&series, &policy);
+    if persist {
+        let store = CandidateStore::open(ctx.db_path()).map_err(|e| (-32603, e.to_string()))?;
+        let sec_label = product
+            .sector
+            .map(|s| format!("S{s:02}"))
+            .unwrap_or_else(|| "S??".into());
+        let mut pkt = CandidatePacket::new(
+            format!("{}-{}", product.tic_id.replace(' ', ""), sec_label),
+            "mast_tess_fits",
+            DomainTag::SingleTransitExoplanet,
+            SignalModality::TimeSeries,
+            Epoch::now(),
+            triage.score.clone(),
+            format!(
+                "MAST TESS {} ({}, {} raw -> {} pts): {} dip(s), surprise={:.3}, SNR={:.2}",
+                product.tic_id,
+                sec_label,
+                n_raw_cadences,
+                triage.n_points,
+                triage.single_transit_dips.len(),
+                triage.score.surprise,
+                triage.score.snr
+            ),
+        );
+        pkt.metrics = json!({
+            "product": product,
+            "n_raw_cadences": n_raw_cadences,
+            "bin_minutes": bin_minutes,
+            "dip_count": triage.single_transit_dips.len(),
+            "dips": triage.single_transit_dips,
+        });
+        store.upsert(&pkt).map_err(|e| (-32603, e.to_string()))?;
+    }
+
+    let mut next_actions = Vec::new();
+    if !triage.single_transit_dips.is_empty() {
+        next_actions.push(NextAction::new(
+            "astro_run_sandbox_script",
+            json!({
+                "template": "tess_pld_single_transit",
+                "template_args": {
+                    "target": product.tic_id,
+                    "sector": product.sector,
+                    "bin_minutes": if bin_minutes > 0.0 { bin_minutes } else { 15.0 }
+                }
+            }),
+            "Transit dip(s) flagged in pure Rust — run lightkurve PLD centroid-shift vetting to rule out background eclipsing binaries.",
+        ));
+    }
+
+    let summary = format!(
+        "Hunted {} (sector {:?}, {} raw -> {} pts): {} single-transit dip(s), surprise={:.3}, SNR={:.2}",
+        product.tic_id,
+        product.sector,
+        n_raw_cadences,
+        triage.n_points,
+        triage.single_transit_dips.len(),
+        triage.score.surprise,
+        triage.score.snr
+    );
+    let env = AuxResponse::ok(
+        summary,
+        json!({
+            "product": product,
+            "n_raw_cadences": n_raw_cadences,
+            "bin_minutes": bin_minutes,
+            "persisted": persist,
+            "triage": triage,
+        }),
+        next_actions,
+    );
+    Ok(serde_json::to_value(env).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1411,7 +1531,7 @@ mod tests {
         assert!(ping["result"].is_object());
 
         let list = tools_list(&json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}));
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
 
         let dir = tempdir().unwrap();
         let ctx = Arc::new(AstroMcpContext::with_data_dir(dir.path().to_path_buf()).unwrap());

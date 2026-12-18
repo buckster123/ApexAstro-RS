@@ -21,6 +21,7 @@ pub const DEFAULT_ALLOWED_HOSTS: &[&str] = &[
     "dc.g-vo.org",
     "gea.esac.esa.int",
     "mast.stsci.edu",
+    "stpubdata.s3.us-east-1.amazonaws.com",
     "www.legacysurvey.org",
     "legacysurvey.org",
     "minorplanetcenter.net",
@@ -203,6 +204,132 @@ impl AstroHttpClient {
                 retry_after_secs: Some(15),
                 fallback_hint: Some(fallback_hint.to_string()),
             })
+    }
+
+    /// Execute an allowlisted GET returning raw bytes, following up to `max_redirects` HTTP
+    /// redirects ONLY when every redirect target also passes the strict HTTPS host allowlist.
+    pub async fn get_bytes_allowlisted_redirects(
+        &self,
+        upstream: &str,
+        url: &str,
+        fallback_hint: &str,
+        max_redirects: usize,
+    ) -> Result<Vec<u8>, HonestDiagnostic> {
+        let mut current = url.to_string();
+        for hop in 0..=max_redirects {
+            let parsed = self.validate_url(&current)?;
+            let resp = self
+                .http
+                .get(parsed)
+                .send()
+                .await
+                .map_err(|e| HonestDiagnostic {
+                    upstream: upstream.to_string(),
+                    http_status: e.status().map(|s| s.as_u16()),
+                    root_cause: format!("HTTP request failed: {e}"),
+                    retry_after_secs: Some(30),
+                    fallback_hint: Some(fallback_hint.to_string()),
+                })?;
+            let status = resp.status();
+            if status.is_redirection() && hop < max_redirects {
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| HonestDiagnostic {
+                        upstream: upstream.to_string(),
+                        http_status: Some(status.as_u16()),
+                        root_cause: format!("redirect HTTP {status} missing Location header"),
+                        retry_after_secs: None,
+                        fallback_hint: Some(fallback_hint.to_string()),
+                    })?;
+                current = loc.to_string();
+                continue;
+            }
+            if !status.is_success() {
+                return Err(HonestDiagnostic {
+                    upstream: upstream.to_string(),
+                    http_status: Some(status.as_u16()),
+                    root_cause: format!("upstream returned HTTP {status}"),
+                    retry_after_secs: if status.as_u16() == 429 {
+                        Some(60)
+                    } else {
+                        None
+                    },
+                    fallback_hint: Some(fallback_hint.to_string()),
+                });
+            }
+            return resp
+                .bytes()
+                .await
+                .map(|b| b.to_vec())
+                .map_err(|e| HonestDiagnostic {
+                    upstream: upstream.to_string(),
+                    http_status: Some(status.as_u16()),
+                    root_cause: format!("failed reading binary body: {e}"),
+                    retry_after_secs: Some(15),
+                    fallback_hint: Some(fallback_hint.to_string()),
+                });
+        }
+        Err(HonestDiagnostic {
+            upstream: upstream.to_string(),
+            http_status: None,
+            root_cause: "exceeded maximum allowlisted redirects".into(),
+            retry_after_secs: None,
+            fallback_hint: Some(fallback_hint.to_string()),
+        })
+    }
+
+    /// Execute an allowlisted `application/x-www-form-urlencoded` POST returning text.
+    pub async fn post_form_text(
+        &self,
+        upstream: &str,
+        url: &str,
+        pairs: &[(&str, &str)],
+        fallback_hint: &str,
+    ) -> Result<String, HonestDiagnostic> {
+        let parsed = self.validate_url(url)?;
+        let resp = self
+            .http
+            .post(parsed)
+            .form(pairs)
+            .send()
+            .await
+            .map_err(|e| HonestDiagnostic {
+                upstream: upstream.to_string(),
+                http_status: e.status().map(|s| s.as_u16()),
+                root_cause: format!("HTTP form POST failed: {e}"),
+                retry_after_secs: Some(30),
+                fallback_hint: Some(fallback_hint.to_string()),
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let snippet = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(240)
+                .collect::<String>();
+            return Err(HonestDiagnostic {
+                upstream: upstream.to_string(),
+                http_status: Some(status.as_u16()),
+                root_cause: format!("upstream returned HTTP {status}: {snippet}"),
+                retry_after_secs: if status.as_u16() == 429 {
+                    Some(60)
+                } else {
+                    None
+                },
+                fallback_hint: Some(fallback_hint.to_string()),
+            });
+        }
+        resp.text().await.map_err(|e| HonestDiagnostic {
+            upstream: upstream.to_string(),
+            http_status: Some(status.as_u16()),
+            root_cause: format!("failed reading form POST response body: {e}"),
+            retry_after_secs: Some(15),
+            fallback_hint: Some(fallback_hint.to_string()),
+        })
     }
 
     /// Execute an allowlisted JSON POST returning text with honest diagnostics.
