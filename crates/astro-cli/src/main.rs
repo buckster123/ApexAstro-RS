@@ -14,7 +14,7 @@ use astro_core::{
 use astro_ingest::{
     assess_taurid_swarm, crossmatch_all, fetch_archival_fits_batch, parse_lightcurve_csv,
     ArchivalCutoutSurvey, AstroHttpClient, FinkTransientConnector, IngestSource, MastTessConnector,
-    MpcNeocpConnector,
+    MpcNeocpConnector, SpaceWeatherConnector, SpacecraftTelemetryConnector,
 };
 use astro_mcp::{serve_stdio, AstroMcpContext};
 use astro_sandbox::{
@@ -173,6 +173,24 @@ enum Commands {
         #[arg(long)]
         out_dir: Option<PathBuf>,
     },
+    /// Live Space Weather & Fennoscandian Magnetometer Nowcaster (NOAA SWPC L1 + Nordic INTERMAGNET)
+    SpaceWeather {
+        /// Nordic INTERMAGNET observatory code (`ABK`, `SOD`, `NUR`, `LER`)
+        #[arg(long, default_value = "ABK")]
+        station: String,
+    },
+    /// Live NASA Deep Space Network (DSN Now) & optional SatNOGS ground-station telemetry monitor
+    Dsn {
+        /// Also query recent SatNOGS ground-station observations
+        #[arg(long, default_value_t = false)]
+        satnogs: bool,
+        /// Optional NORAD catalog ID filter for SatNOGS
+        #[arg(long)]
+        norad: Option<u64>,
+        /// Max SatNOGS observations to return
+        #[arg(long, default_value_t = 5)]
+        satnogs_limit: usize,
+    },
 }
 
 #[tokio::main]
@@ -252,6 +270,14 @@ async fn main() -> Result<()> {
             min_recall,
         } => cmd_bench(policy.as_deref(), min_precision, min_recall, cli.json),
         Commands::WaterfallDemo { out_dir } => cmd_waterfall_demo(&data_dir, out_dir, cli.json),
+        Commands::SpaceWeather { station } => {
+            cmd_space_weather(&data_dir, &station, cli.json).await
+        }
+        Commands::Dsn {
+            satnogs,
+            norad,
+            satnogs_limit,
+        } => cmd_dsn(&data_dir, satnogs, norad, satnogs_limit, cli.json).await,
     }
 }
 
@@ -1210,6 +1236,168 @@ fn cmd_waterfall_demo(data_dir: &Path, out_dir: Option<PathBuf>, as_json: bool) 
             triage.persistent_rfi_channels
         );
         println!("  Flags         : {:?}", triage.score.flags);
+    }
+    Ok(())
+}
+
+async fn cmd_space_weather(data_dir: &Path, station: &str, as_json: bool) -> Result<()> {
+    let client = AstroHttpClient::new(20)?;
+    let connector = SpaceWeatherConnector::new(client);
+    let report = connector.fetch_nowcast(station).await?;
+    if !report.feeds_succeeded.is_empty() {
+        let store = CandidateStore::open(data_dir.join("candidates.db"))?;
+        store.upsert(&SpaceWeatherConnector::to_candidate_packet(&report))?;
+    }
+
+    if as_json {
+        let env = AuxResponse::ok(
+            format!(
+                "Space Weather [{}]: {} feeds ok, kiosk_alert={}",
+                report.alert_level.as_str(),
+                report.feeds_succeeded.len(),
+                report.kiosk_alert_recommended
+            ),
+            report,
+            Vec::new(),
+        );
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!(
+            "Space Weather & Fennoscandian Aurora Nowcast [{}] (surprise={:.3}, kiosk_alert={}):",
+            report.alert_level.as_str(),
+            report.surprise,
+            report.kiosk_alert_recommended
+        );
+        if let Some(m) = &report.latest_mag {
+            println!(
+                "  L1 IMF ({}) : Bt={:.2} nT | Bz={:+.2} nT (60m min={:+.2} nT) @ {}",
+                m.source,
+                m.bt_nt,
+                m.bz_gsm_nt,
+                report.min_bz_60m_nt.unwrap_or(m.bz_gsm_nt),
+                m.time_tag
+            );
+        }
+        if let Some(p) = &report.latest_plasma {
+            println!(
+                "  Solar Wind  : V={:.1} km/s | n={} p/cm³ @ {}",
+                p.speed_kms,
+                p.density_pcm3
+                    .map(|d| format!("{d:.2}"))
+                    .unwrap_or_else(|| "?".into()),
+                p.time_tag
+            );
+        }
+        if let Some(kp) = &report.latest_kp {
+            println!("  Planetary Kp: {:.2} @ {}", kp.kp, kp.time_tag);
+        }
+        if let Some(g) = &report.magnetometer {
+            println!(
+                "  Ground Mag  : {} ({}, {:.2}°N) | H={:.1} nT (ΔH={:+.1} nT) | max|dB/dt|={:.2} nT/min @ {}",
+                g.station,
+                g.station_name,
+                g.latitude_deg,
+                g.latest_h_nt,
+                g.delta_h_nt,
+                g.max_abs_db_dt_60m_nt_min,
+                g.latest_time_utc
+            );
+        }
+        if !report.flags.is_empty() {
+            println!("  Flags       : {:?}", report.flags);
+        }
+        for d in &report.diagnostics {
+            println!("  [diag {}] {}", d.upstream, d.root_cause);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_dsn(
+    data_dir: &Path,
+    include_satnogs: bool,
+    norad: Option<u64>,
+    satnogs_limit: usize,
+    as_json: bool,
+) -> Result<()> {
+    let client = AstroHttpClient::new(20)?;
+    let connector = SpacecraftTelemetryConnector::new(client);
+    let report = connector
+        .fetch_report(true, include_satnogs, norad, satnogs_limit)
+        .await;
+    let pkts = SpacecraftTelemetryConnector::to_candidate_packets(&report);
+    if !pkts.is_empty() {
+        let store = CandidateStore::open(data_dir.join("candidates.db"))?;
+        for pkt in &pkts {
+            store.upsert(pkt)?;
+        }
+    }
+
+    if as_json {
+        let env = AuxResponse::ok(
+            format!(
+                "DSN active links={}, SatNOGS obs={}",
+                report
+                    .dsn
+                    .as_ref()
+                    .map(|d| d.active_links.len())
+                    .unwrap_or(0),
+                report.satnogs.len()
+            ),
+            report,
+            Vec::new(),
+        );
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        if let Some(dsn) = &report.dsn {
+            println!(
+                "NASA Deep Space Network Now ({} dishes across {:?}, {} active signal locks):",
+                dsn.total_dishes,
+                dsn.stations_seen,
+                dsn.active_links.len()
+            );
+            for l in &dsn.active_links {
+                let rate = l
+                    .data_rate_bps
+                    .map(|r| {
+                        if r < 1000.0 {
+                            format!("{r:.0} bps")
+                        } else {
+                            format!("{:.1} kbps", r / 1000.0)
+                        }
+                    })
+                    .unwrap_or_else(|| "n/a".into());
+                let pwr = l
+                    .power_dbm
+                    .map(|p| format!("{p:.0} dBm"))
+                    .unwrap_or_else(|| "n/a".into());
+                println!(
+                    "  [{:9} {:5}] {:6} {:8} {}-band | {:>11} | {:>9} {:?}",
+                    l.station, l.dish, l.spacecraft, l.direction, l.band, rate, pwr, l.flags
+                );
+            }
+            if !dsn.standby_targets.is_empty() {
+                println!("  Standby/Pre-lock targets: {:?}", dsn.standby_targets);
+            }
+        }
+        if !report.satnogs.is_empty() {
+            println!("SatNOGS Recent Observations ({}):", report.satnogs.len());
+            for o in &report.satnogs {
+                println!(
+                    "  obs={} NORAD={:?} st={} status={} max_el={:?}° tx={:?} {:?}",
+                    o.id,
+                    o.norad_cat_id,
+                    o.station_name,
+                    o.status,
+                    o.max_altitude_deg,
+                    o.transmitter,
+                    o.flags
+                );
+            }
+        }
+        for d in &report.diagnostics {
+            println!("  [diag {}] {}", d.upstream, d.root_cause);
+        }
     }
     Ok(())
 }

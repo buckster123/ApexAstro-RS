@@ -3,9 +3,11 @@
 pub mod client;
 pub mod crossmatch;
 pub mod desi;
+pub mod dsn;
 pub mod fink;
 pub mod mpc;
 pub mod panstarrs;
+pub mod space_weather;
 pub mod tess;
 
 use anyhow::Result;
@@ -15,10 +17,19 @@ use async_trait::async_trait;
 pub use client::{AstroHttpClient, DEFAULT_ALLOWED_HOSTS};
 pub use crossmatch::{crossmatch_all, CatalogMatch, CrossmatchReport, NoveltyVerdict};
 pub use desi::DesiCutoutFetcher;
+pub use dsn::{
+    DsnSignalLock, DsnSnapshot, SatNogsObservation, SpacecraftTelemetryConnector,
+    SpacecraftTelemetryReport,
+};
 pub use fink::{FinkObjectMeta, FinkTransientConnector, FinkTripletCutout};
 pub use mpc::{assess_taurid_swarm, MpcNeoEntry, MpcNeocpConnector, TauridAssessment};
 pub use panstarrs::{
     fetch_archival_fits_batch, ArchivalCutoutSurvey, FetchedArchivalCutout, PanStarrsCutoutFetcher,
+};
+pub use space_weather::{
+    assess_space_weather, resolve_nordic_station, GroundMagnetometerSummary, PlanetaryKpSample,
+    SolarWindMagSample, SolarWindPlasmaSample, SpaceWeatherAlertLevel, SpaceWeatherConnector,
+    SpaceWeatherReport,
 };
 pub use tess::{parse_lightcurve_csv, MastTessConnector, TicTarget};
 

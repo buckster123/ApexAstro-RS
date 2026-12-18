@@ -106,6 +106,14 @@ pub fn build_morning_digest(
             "Archival Cutout Morphology Anomalies (DESI / Hubble)",
         ),
         ("radio_waterfall", "Radio / SDR Waterfall Anomalies"),
+        (
+            "space_weather",
+            "Space Weather & Aurora Nowcast (NOAA SWPC / INTERMAGNET)",
+        ),
+        (
+            "spacecraft_telemetry",
+            "Deep Space Network & SatNOGS Telemetry",
+        ),
         ("terrestrial_sensor", "Terrestrial Sensor Anomalies"),
     ];
 
