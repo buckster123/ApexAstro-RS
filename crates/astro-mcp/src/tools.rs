@@ -220,5 +220,20 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "astro_hunt_tess_lightcurve",
+            "description": "Pure-Rust NASA MAST TESS PDCSAP_FLUX light-curve hunter (Phase 5B): queries MAST CAOM, downloads a TESS SPOC FITS BINTABLE directly in Rust (zero Python), optionally bins cadences, runs Layer 1 single-transit dip & Haar-wavelet triage, persists flagged candidates to SQLite, and suggests lightkurve PLD centroid-vetting follow-up.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["tic_id"],
+                "properties": {
+                    "tic_id": { "type": "string", "description": "TESS Input Catalog ID (e.g. '25155310' or 'TIC 25155310')" },
+                    "sector": { "type": "integer", "description": "Optional TESS sector number (omit for first available 120s SPOC sector)" },
+                    "bin_minutes": { "type": "number", "default": 15.0, "description": "Pure-Rust median binning window in minutes before Layer 1 dip search (0 disables binning)" },
+                    "policy_name": { "type": "string", "description": "Optional registered triage policy name" },
+                    "persist": { "type": "boolean", "default": true }
+                }
+            }
+        }),
     ]
 }

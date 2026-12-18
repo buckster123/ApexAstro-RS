@@ -31,7 +31,7 @@ pub use space_weather::{
     SolarWindMagSample, SolarWindPlasmaSample, SpaceWeatherAlertLevel, SpaceWeatherConnector,
     SpaceWeatherReport,
 };
-pub use tess::{parse_lightcurve_csv, MastTessConnector, TicTarget};
+pub use tess::{parse_lightcurve_csv, MastTessConnector, TessLightCurveProduct, TicTarget};
 
 /// Generic ingestion source trait so astronomy streams (Fink, TESS, DESI, MPC)
 /// and future non-astronomy feeds (SDR, seismic, satellite telemetry) plug into

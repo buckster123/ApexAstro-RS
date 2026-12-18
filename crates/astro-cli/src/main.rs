@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
-use astro_core::fits::encode_fits_f32;
+use astro_core::fits::{bin_timeseries, encode_fits_f32};
 use astro_core::{
     build_morning_digest, candidate_to_cerebro_memory, export_candidates_jsonl, render_cutout_png,
     render_triplet_png, render_waterfall_png, AuxResponse, CandidateFilter, CandidatePacket,
@@ -194,6 +194,18 @@ enum Commands {
         #[arg(long, default_value_t = 5)]
         satnogs_limit: usize,
     },
+    /// Pure-Rust NASA MAST TESS PDCSAP_FLUX light-curve hunter (downloads FITS BINTABLE directly & runs Layer 1 dip triage)
+    HuntTess {
+        /// TESS Input Catalog ID (e.g. "25155310" or "TIC 25155310")
+        #[arg(long)]
+        tic: String,
+        /// Optional TESS sector number
+        #[arg(long)]
+        sector: Option<u32>,
+        /// Pure-Rust median binning window in minutes (0 keeps raw 2-min cadence)
+        #[arg(long, default_value_t = 15.0)]
+        bin_minutes: f64,
+    },
 }
 
 #[tokio::main]
@@ -293,6 +305,11 @@ async fn main() -> Result<()> {
             norad,
             satnogs_limit,
         } => cmd_dsn(&data_dir, satnogs, norad, satnogs_limit, cli.json).await,
+        Commands::HuntTess {
+            tic,
+            sector,
+            bin_minutes,
+        } => cmd_hunt_tess(&data_dir, &tic, sector, bin_minutes, cli.json).await,
     }
 }
 
@@ -1419,6 +1436,119 @@ async fn cmd_dsn(
         }
         for d in &report.diagnostics {
             println!("  [diag {}] {}", d.upstream, d.root_cause);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_hunt_tess(
+    data_dir: &Path,
+    tic: &str,
+    sector: Option<u32>,
+    bin_minutes: f64,
+    as_json: bool,
+) -> Result<()> {
+    let client = AstroHttpClient::new(30)?;
+    let connector = MastTessConnector::new(client);
+    let (product, raw_lc) = connector
+        .fetch_tess_lightcurve(tic, sector)
+        .await
+        .map_err(|d| {
+            anyhow::anyhow!(
+                "{} (http={:?}): {}",
+                d.upstream,
+                d.http_status,
+                d.root_cause
+            )
+        })?;
+
+    let n_raw = raw_lc.timestamps.len();
+    let series = if bin_minutes.is_finite() && bin_minutes > 0.0 {
+        bin_timeseries(&raw_lc, bin_minutes)?
+    } else {
+        raw_lc
+    };
+    let triage = score_timeseries(&series, &TriagePolicy::default());
+
+    let sec_label = product
+        .sector
+        .map(|s| format!("S{s:02}"))
+        .unwrap_or_else(|| "S??".into());
+    let store = CandidateStore::open(data_dir.join("candidates.db"))?;
+    let mut pkt = CandidatePacket::new(
+        format!("{}-{}", product.tic_id.replace(' ', ""), sec_label),
+        "mast_tess_fits",
+        DomainTag::SingleTransitExoplanet,
+        SignalModality::TimeSeries,
+        Epoch::now(),
+        triage.score.clone(),
+        format!(
+            "MAST TESS {} ({}, {} raw -> {} pts): {} dip(s), surprise={:.3}, SNR={:.2}",
+            product.tic_id,
+            sec_label,
+            n_raw,
+            triage.n_points,
+            triage.single_transit_dips.len(),
+            triage.score.surprise,
+            triage.score.snr
+        ),
+    );
+    pkt.metrics = json!({
+        "product": product,
+        "n_raw_cadences": n_raw,
+        "bin_minutes": bin_minutes,
+        "dips": triage.single_transit_dips,
+    });
+    store.upsert(&pkt)?;
+
+    if as_json {
+        let env = AuxResponse::ok(
+            format!(
+                "Hunted {} ({}): {} dip(s), surprise={:.3}, SNR={:.2}",
+                product.tic_id,
+                sec_label,
+                triage.single_transit_dips.len(),
+                triage.score.surprise,
+                triage.score.snr
+            ),
+            json!({
+                "product": product,
+                "n_raw_cadences": n_raw,
+                "bin_minutes": bin_minutes,
+                "triage": triage,
+            }),
+            Vec::new(),
+        );
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!(
+            "Pure-Rust MAST TESS Hunter: {} ({}, obs={})",
+            product.tic_id, sec_label, product.obs_id
+        );
+        println!(
+            "  Cadences : {} raw -> {} binned ({:.0}m) | robust_sigma={:.1} ppm",
+            n_raw,
+            triage.n_points,
+            bin_minutes,
+            triage.robust_sigma * 1e6
+        );
+        println!(
+            "  Triage   : {} dip(s) | surprise={:.3} | peak_snr={:.2} | passes={}",
+            triage.single_transit_dips.len(),
+            triage.score.surprise,
+            triage.score.snr,
+            triage.passes_threshold
+        );
+        for d in &triage.single_transit_dips {
+            println!(
+                "    dip: BTJD [{:.4}..{:.4}] dur={:.4}d depth={:.0} ppm peak={:.2}σ ({} pts)",
+                d.start_time,
+                d.end_time,
+                d.duration_days,
+                d.depth_fraction * 1e6,
+                d.peak_sigma,
+                d.num_points
+            );
         }
     }
     Ok(())

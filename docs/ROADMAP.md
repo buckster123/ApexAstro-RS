@@ -55,7 +55,7 @@ Tracking our progress from initial scaffold to autonomous, self-evolving cosmic 
 ## Phase 5 — Multi-Domain Heliosphere, Deep-Space & Terrestrial Expansion 🚧 In Progress
 - [x] **Module C — Space Weather & Fennoscandian Magnetometer Nowcaster (`astro_space_weather`, `apex-astro space-weather`):** Live NOAA SWPC 1-min L1 solar wind (`rtsw_mag_1m.json`, `rtsw_wind_1m.json`), planetary Kp, and Nordic BGS INTERMAGNET ground magnetometers (`ABK`, `SOD`, `NUR`, `LER`) scoring southward IMF `Bz` and real-time local `|dB/dt|` substorm onsets with kiosk alert recommendations.
 - [x] **Module D — NASA Deep Space Network (DSN Now) & SatNOGS Telemetry Monitor (`astro_spacecraft_telemetry`, `apex-astro dsn`):** Live `eyes.nasa.gov/dsn/data/dsn.xml` dish-lock telemetry across Goldstone/Madrid/Canberra plus SatNOGS open ground-station observations with weak-carrier / failed-pass anomaly flagging.
-- [ ] **Module B — Pure-Rust NASA MAST TESS `PDCSAP_FLUX` Light-Curve Hunter & CVZ Sweep**
+- [x] **Module B — Pure-Rust NASA MAST TESS `PDCSAP_FLUX` Light-Curve Hunter (`astro_hunt_tess_lightcurve`, `apex-astro hunt-tess`):** Unauthenticated MAST CAOM search + allowlisted 307 S3 download + pure-Rust FITS `BINTABLE` (`TIME`, `PDCSAP_FLUX`, `QUALITY`) reader + pure-Rust median binning + automatic `lightkurve` PLD follow-up handoff.
 - [ ] **Module E — Open Seismology & Infrasound Bolide Correlator (FDSN miniSEED)**
 - [ ] **Module A — Live VHF Meteor Scatter Radar (`--features sdr`, awaits RTL-SDR hardware)**
 - [ ] **Module F — Colony Mesh Parallax & Nightly Detector Federation (awaits multi-node deployment)**
