@@ -2078,18 +2078,100 @@ fn draw_signal_plot(
         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(68, 112, 148, 80)),
     );
 
-    let mapped: Vec<Pos2> = points
-        .iter()
-        .map(|&(x, y)| {
-            let fx = ((x - x_min) / (x_max - x_min)).clamp(0.0, 1.0) as f32;
-            let fy = ((y - y_min) / y_span).clamp(0.0, 1.0) as f32;
-            Pos2::new(
-                inner.left() + fx * inner.width(),
-                inner.bottom() - fy * inner.height(),
-            )
-        })
+    let (segments, gaps) = split_signal_segments(points);
+    let map_pt = |(x, y): (f64, f64)| -> Pos2 {
+        let fx = ((x - x_min) / (x_max - x_min)).clamp(0.0, 1.0) as f32;
+        let fy = ((y - y_min) / y_span).clamp(0.0, 1.0) as f32;
+        Pos2::new(
+            inner.left() + fx * inner.width(),
+            inner.bottom() - fy * inner.height(),
+        )
+    };
+
+    // Paint subtle shaded vertical bands across genuine time gaps (e.g. TESS perigee downlinks)
+    for (gx0, gx1) in gaps {
+        let x0 = map_pt((gx0, y_min)).x;
+        let x1 = map_pt((gx1, y_min)).x;
+        if x1 > x0 + 1.5 {
+            let band =
+                Rect::from_min_max(Pos2::new(x0, inner.top()), Pos2::new(x1, inner.bottom()));
+            painter.rect_filled(
+                band,
+                2.0,
+                Color32::from_rgba_unmultiplied(115, 145, 180, 26),
+            );
+            let edge_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(125, 165, 205, 70));
+            painter.line_segment([band.left_top(), band.left_bottom()], edge_stroke);
+            painter.line_segment([band.right_top(), band.right_bottom()], edge_stroke);
+            if band.width() >= 26.0 {
+                painter.text(
+                    Pos2::new(band.center().x, band.top() + 8.0),
+                    egui::Align2::CENTER_TOP,
+                    "GAP",
+                    FontId::monospace(10.5),
+                    Color32::from_rgba_unmultiplied(165, 200, 230, 180),
+                );
+            }
+        }
+    }
+
+    // Draw each continuous segment separately (pen lifted cleanly across gaps)
+    for seg in segments {
+        if seg.len() >= 2 {
+            let mapped: Vec<Pos2> = seg.into_iter().map(map_pt).collect();
+            painter.add(egui::Shape::line(mapped, Stroke::new(1.6_f32, line_color)));
+        } else if let Some(&pt) = seg.first() {
+            painter.circle_filled(map_pt(pt), 2.0, line_color);
+        }
+    }
+}
+
+type SignalSplit = (Vec<Vec<(f64, f64)>>, Vec<(f64, f64)>);
+
+/// Split a sorted `(x, y)` signal into continuous segments and `(x_start, x_end)` gap spans
+/// whenever consecutive timestamps jump by more than `5 * median_dt`.
+fn split_signal_segments(points: &[(f64, f64)]) -> SignalSplit {
+    if points.len() < 2 {
+        return (
+            if points.is_empty() {
+                Vec::new()
+            } else {
+                vec![points.to_vec()]
+            },
+            Vec::new(),
+        );
+    }
+
+    let mut dts: Vec<f64> = points
+        .windows(2)
+        .map(|w| w[1].0 - w[0].0)
+        .filter(|&dt| dt.is_finite() && dt > 0.0)
         .collect();
-    painter.add(egui::Shape::line(mapped, Stroke::new(1.6_f32, line_color)));
+    if dts.is_empty() {
+        return (vec![points.to_vec()], Vec::new());
+    }
+    dts.sort_by(|a, b| a.total_cmp(b));
+    let median_dt = dts[dts.len() / 2];
+    let gap_threshold = (median_dt * 5.0).max(1e-9);
+
+    let mut segments: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut gaps: Vec<(f64, f64)> = Vec::new();
+    let mut cur = vec![points[0]];
+
+    for &pt in &points[1..] {
+        let prev = *cur.last().unwrap();
+        let dt = pt.0 - prev.0;
+        if dt.is_finite() && dt > gap_threshold {
+            segments.push(std::mem::take(&mut cur));
+            gaps.push((prev.0, pt.0));
+        }
+        cur.push(pt);
+    }
+    if !cur.is_empty() {
+        segments.push(cur);
+    }
+    (segments, gaps)
 }
 
 fn load_png_as_color_image(path: &Path) -> Result<ColorImage> {
@@ -2250,4 +2332,28 @@ pub fn run_hud_native(
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe native launch failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_signal_segments_lifts_pen_across_data_gaps() {
+        // Regular 0.05d cadence with a 1.5d TESS mid-sector perigee downlink gap
+        let pts = vec![
+            (1500.00, 1.0),
+            (1500.05, 1.0),
+            (1500.10, 0.99),
+            (1500.15, 1.0),
+            (1501.65, 1.0),
+            (1501.70, 0.985),
+            (1501.75, 1.0),
+        ];
+        let (segs, gaps) = split_signal_segments(&pts);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].len(), 4);
+        assert_eq!(segs[1].len(), 3);
+        assert_eq!(gaps, vec![(1500.15, 1501.65)]);
+    }
 }
