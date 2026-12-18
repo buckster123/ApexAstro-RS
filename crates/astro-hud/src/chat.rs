@@ -87,38 +87,65 @@ pub fn detect_gemini_api_key() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Parse a single ACP JSON-RPC notification line and extract any displayable text chunk or tool badge.
+/// Parse a single ACP JSON-RPC notification or server-request line.
+///
+/// NOTE: JSON-RPC 2.0 `id` may be either an integer (e.g. our client requests `1, 2, 3`)
+/// OR a string (e.g. `agy acp` server requests like `session/request_permission` with `"id": "1"`).
 pub fn parse_acp_notification_line(line: &str) -> AcpLineEvent {
     let Ok(val) = serde_json::from_str::<Value>(line) else {
         return AcpLineEvent::Ignored;
     };
-    if let Some(id) = val.get("id").and_then(Value::as_u64) {
-        if val.get("method").and_then(Value::as_str) == Some("session/request_permission") {
-            let tool_name = val["params"]["toolCall"]["title"]
-                .as_str()
-                .or_else(|| val["params"]["toolCall"]["name"].as_str())
-                .unwrap_or("tool")
-                .to_string();
-            let allow_option_id = val["params"]["options"]
-                .as_array()
-                .and_then(|opts| {
+    if let Some(raw_id) = val.get("id") {
+        if !raw_id.is_null() {
+            if val.get("method").and_then(Value::as_str) == Some("session/request_permission") {
+                let tc = &val["params"]["toolCall"];
+                let tool_name = tc["title"]
+                    .as_str()
+                    .or_else(|| tc["name"].as_str())
+                    .unwrap_or("tool")
+                    .to_string();
+                let server_name = tc["args"]["ServerName"]
+                    .as_str()
+                    .or_else(|| tc["rawInput"]["ServerName"].as_str())
+                    .map(str::to_string);
+                let allow_option_id = val["params"]["options"]
+                    .as_array()
+                    .and_then(|opts| {
+                        opts.iter().find_map(|o| {
+                            let kind = o["kind"].as_str().unwrap_or("");
+                            if kind == "allow_once" || kind == "allow_always" {
+                                o["optionId"].as_str().map(str::to_string)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .unwrap_or_else(|| "allow".to_string());
+                let reject_option_id = val["params"]["options"].as_array().and_then(|opts| {
                     opts.iter().find_map(|o| {
                         let kind = o["kind"].as_str().unwrap_or("");
-                        if kind == "allow_once" || kind == "allow_always" {
+                        if kind == "reject_once" || kind == "reject_always" {
                             o["optionId"].as_str().map(str::to_string)
                         } else {
                             None
                         }
                     })
-                })
-                .unwrap_or_else(|| "allow_once".to_string());
-            return AcpLineEvent::PermissionRequest {
-                id,
-                tool_name,
-                allow_option_id,
-            };
+                });
+                return AcpLineEvent::PermissionRequest {
+                    id: raw_id.clone(),
+                    tool_name,
+                    server_name,
+                    allow_option_id,
+                    reject_option_id,
+                };
+            }
+            if let Some(num_id) = raw_id.as_u64() {
+                return AcpLineEvent::Response {
+                    id: num_id,
+                    payload: val,
+                };
+            }
         }
-        return AcpLineEvent::Response { id, payload: val };
     }
     if val.get("method").and_then(Value::as_str) == Some("session/update") {
         let upd = &val["params"]["update"];
@@ -133,9 +160,12 @@ pub fn parse_acp_notification_line(line: &str) -> AcpLineEvent {
                 let title = upd["title"]
                     .as_str()
                     .or_else(|| upd["name"].as_str())
-                    .or_else(|| upd["status"].as_str())
-                    .unwrap_or("working");
-                return AcpLineEvent::ToolActivity(title.to_string());
+                    .unwrap_or("tool");
+                let status = upd["status"].as_str().unwrap_or("running");
+                return AcpLineEvent::ToolActivity {
+                    title: title.to_string(),
+                    status: status.to_string(),
+                };
             }
             _ => {}
         }
@@ -146,11 +176,16 @@ pub fn parse_acp_notification_line(line: &str) -> AcpLineEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AcpLineEvent {
     TextChunk(String),
-    ToolActivity(String),
+    ToolActivity {
+        title: String,
+        status: String,
+    },
     PermissionRequest {
-        id: u64,
+        id: Value,
         tool_name: String,
+        server_name: Option<String>,
         allow_option_id: String,
+        reject_option_id: Option<String>,
     },
     Response {
         id: u64,
@@ -230,7 +265,8 @@ impl LiveAcpSession {
         prompt_text: &str,
         bridge_port: u16,
         snapshot: &Arc<Mutex<HudSnapshot>>,
-    ) -> Result<()> {
+        chat_rx: &mut mpsc::Receiver<ChatCommand>,
+    ) -> Result<TurnOutcome> {
         let req_id = self.next_id;
         self.next_id += 1;
 
@@ -269,65 +305,122 @@ impl LiveAcpSession {
             });
         }
 
-        while let Some(line) = self.stdout_lines.next_line().await? {
-            if line.trim().is_empty() {
-                continue;
-            }
-            match parse_acp_notification_line(&line) {
-                AcpLineEvent::TextChunk(chunk) => {
-                    let mut g = snapshot.lock().unwrap();
-                    if let Some(last) = g.chat_messages.last_mut() {
-                        if last.role == "assistant" {
-                            last.text.push_str(&chunk);
+        loop {
+            tokio::select! {
+                line_res = self.stdout_lines.next_line() => {
+                    let Some(line) = line_res? else {
+                        break;
+                    };
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match parse_acp_notification_line(&line) {
+                        AcpLineEvent::TextChunk(chunk) => {
+                            let mut g = snapshot.lock().unwrap();
+                            g.chat_status = Some("Streaming CASTOR reply...".into());
+                            if let Some(last) = g.chat_messages.last_mut() {
+                                if last.role == "assistant" {
+                                    last.text.push_str(&chunk);
+                                }
+                            }
+                        }
+                        AcpLineEvent::ToolActivity { title, status } => {
+                            let mut g = snapshot.lock().unwrap();
+                            let short = if title.len() > 44 {
+                                format!("{}...", &title[..44])
+                            } else {
+                                title
+                            };
+                            g.chat_status = Some(format!("ACP [{status}]: {short}"));
+                        }
+                        AcpLineEvent::PermissionRequest {
+                            id,
+                            tool_name,
+                            server_name,
+                            allow_option_id,
+                            reject_option_id,
+                        } => {
+                            let lower_name = tool_name.to_ascii_lowercase();
+                            let lower_srv = server_name
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            // Auto-approve apex-astro, cerebro-cortex, prefrontal, and read/search tools
+                            let safe = lower_srv == "apex-astro"
+                                || lower_srv == "prefrontal"
+                                || lower_srv == "cerebro-cortex"
+                                || lower_name.contains("astro")
+                                || lower_name.contains("read")
+                                || lower_name.contains("search")
+                                || lower_name.contains("prefrontal");
+                            let resp = if safe {
+                                {
+                                    let mut g = snapshot.lock().unwrap();
+                                    g.chat_status = Some(format!("Running {tool_name}..."));
+                                }
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "outcome": {
+                                            "outcome": "selected",
+                                            "optionId": allow_option_id
+                                        }
+                                    }
+                                })
+                            } else if let Some(rej) = reject_option_id {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "outcome": {
+                                            "outcome": "selected",
+                                            "optionId": rej
+                                        }
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "outcome": { "outcome": "cancelled" }
+                                    }
+                                })
+                            };
+                            write_json_line(&mut self.stdin, &resp).await?;
+                        }
+                        AcpLineEvent::Response { id, payload } if id == req_id => {
+                            if let Some(err) = payload.get("error") {
+                                anyhow::bail!("agy acp error: {err}");
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                maybe_cmd = chat_rx.recv() => {
+                    match maybe_cmd {
+                        Some(ChatCommand::CancelTurn) => {
+                            self.cancel().await;
+                            let mut g = snapshot.lock().unwrap();
+                            g.chat_status = Some("Cancelling turn...".into());
+                            return Ok(TurnOutcome::Cancelled);
+                        }
+                        Some(ChatCommand::ResetSession) => {
+                            return Ok(TurnOutcome::ResetRequested);
+                        }
+                        Some(ChatCommand::Shutdown) | None => {
+                            return Ok(TurnOutcome::ShutdownRequested);
+                        }
+                        Some(ChatCommand::SendPrompt { .. }) => {
+                            // Ignore overlapping sends while busy
                         }
                     }
                 }
-                AcpLineEvent::ToolActivity(title) => {
-                    let mut g = snapshot.lock().unwrap();
-                    g.chat_status = Some(format!("ACP tool: {title}"));
-                }
-                AcpLineEvent::PermissionRequest {
-                    id,
-                    tool_name,
-                    allow_option_id,
-                } => {
-                    // Auto-approve safe apex-astro observation & HUD tools; reject unknown destructive requests
-                    let safe = tool_name.to_ascii_lowercase().contains("astro")
-                        || tool_name.to_ascii_lowercase().contains("read")
-                        || tool_name.to_ascii_lowercase().contains("search")
-                        || tool_name.to_ascii_lowercase().contains("prefrontal");
-                    let resp = if safe {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "outcome": {
-                                    "outcome": "selected",
-                                    "optionId": allow_option_id
-                                }
-                            }
-                        })
-                    } else {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "outcome": { "outcome": "cancelled" }
-                            }
-                        })
-                    };
-                    write_json_line(&mut self.stdin, &resp).await?;
-                }
-                AcpLineEvent::Response { id, payload } if id == req_id => {
-                    if let Some(err) = payload.get("error") {
-                        anyhow::bail!("agy acp error: {err}");
-                    }
-                    break;
-                }
-                _ => {}
             }
         }
-        Ok(())
+        Ok(TurnOutcome::Completed)
     }
 
     async fn cancel(&mut self) {
@@ -342,6 +435,13 @@ impl LiveAcpSession {
     async fn terminate(&mut self) {
         let _ = self.child.kill().await;
     }
+}
+
+enum TurnOutcome {
+    Completed,
+    Cancelled,
+    ResetRequested,
+    ShutdownRequested,
 }
 
 async fn write_json_line(stdin: &mut ChildStdin, val: &Value) -> Result<()> {
@@ -490,17 +590,58 @@ pub fn spawn_chat_worker(
                             let res = acp_session
                                 .as_mut()
                                 .unwrap()
-                                .send_prompt_streaming(&trimmed, bridge_port, &snapshot)
+                                .send_prompt_streaming(
+                                    &trimmed,
+                                    bridge_port,
+                                    &snapshot,
+                                    &mut chat_rx,
+                                )
                                 .await;
-                            if let Err(e) = res {
-                                if let Some(mut s) = acp_session.take() {
-                                    s.terminate().await;
+                            match res {
+                                Ok(TurnOutcome::Completed) => {
+                                    let mut g = snapshot.lock().unwrap();
+                                    g.chat_busy = false;
+                                    g.chat_status = None;
                                 }
-                                push_assistant_error(&snapshot, &format!("ACP turn error: {e}"));
-                            } else {
-                                let mut g = snapshot.lock().unwrap();
-                                g.chat_busy = false;
-                                g.chat_status = None;
+                                Ok(TurnOutcome::Cancelled) => {
+                                    // Recycle session cleanly so cancelled turn leaves zero stale responses
+                                    if let Some(mut s) = acp_session.take() {
+                                        s.terminate().await;
+                                    }
+                                    let mut g = snapshot.lock().unwrap();
+                                    g.chat_busy = false;
+                                    g.chat_status = Some("Turn cancelled".into());
+                                }
+                                Ok(TurnOutcome::ResetRequested) => {
+                                    if let Some(mut s) = acp_session.take() {
+                                        s.terminate().await;
+                                    }
+                                    let mut g = snapshot.lock().unwrap();
+                                    g.chat_messages.clear();
+                                    g.chat_messages.push(ChatMessage {
+                                        role: "system".into(),
+                                        text: "Started fresh CASTOR astronomer session.".into(),
+                                        timestamp_utc: Utc::now().format("%H:%M:%S").to_string(),
+                                        backend: None,
+                                    });
+                                    g.chat_busy = false;
+                                    g.chat_status = None;
+                                }
+                                Ok(TurnOutcome::ShutdownRequested) => {
+                                    if let Some(mut s) = acp_session.take() {
+                                        s.terminate().await;
+                                    }
+                                    break;
+                                }
+                                Err(e) => {
+                                    if let Some(mut s) = acp_session.take() {
+                                        s.terminate().await;
+                                    }
+                                    push_assistant_error(
+                                        &snapshot,
+                                        &format!("ACP turn error: {e}"),
+                                    );
+                                }
                             }
                         }
                         ChatBackend::GeminiApi => {
@@ -611,19 +752,25 @@ mod tests {
             AcpLineEvent::TextChunk("CASTOR ACP ONLINE".to_string())
         );
 
-        let tool_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"abc","update":{"sessionUpdate":"tool_call","title":"astro_space_weather"}}}"#;
+        let tool_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"abc","update":{"sessionUpdate":"tool_call","title":"MCP Tool astro_space_weather","status":"in_progress"}}}"#;
         assert_eq!(
             parse_acp_notification_line(tool_line),
-            AcpLineEvent::ToolActivity("astro_space_weather".to_string())
+            AcpLineEvent::ToolActivity {
+                title: "MCP Tool astro_space_weather".to_string(),
+                status: "in_progress".to_string(),
+            }
         );
 
-        let perm_line = r#"{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"toolCall":{"title":"astro_space_weather"},"options":[{"optionId":"opt-1","kind":"allow_once"}]}}"#;
+        // Real captured live `agy acp` permission request (note JSON string `"id": "1"`!)
+        let perm_line = r#"{"jsonrpc":"2.0","method":"session/request_permission","params":{"sessionId":"0b90b2ee","toolCall":{"sessionUpdate":"tool_call","name":"call_mcp_tool","args":{"ServerName":"apex-astro","ToolName":"astro_space_weather"},"title":"MCP Tool astro_space_weather"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]},"id":"1"}"#;
         assert_eq!(
             parse_acp_notification_line(perm_line),
             AcpLineEvent::PermissionRequest {
-                id: 9,
-                tool_name: "astro_space_weather".into(),
-                allow_option_id: "opt-1".into(),
+                id: Value::String("1".into()),
+                tool_name: "MCP Tool astro_space_weather".into(),
+                server_name: Some("apex-astro".into()),
+                allow_option_id: "allow".into(),
+                reject_option_id: Some("deny".into()),
             }
         );
     }
