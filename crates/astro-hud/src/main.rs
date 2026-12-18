@@ -90,12 +90,18 @@ fn main() -> Result<()> {
         let addr =
             spawn_loopback_bridge(cli.port, Arc::clone(&snapshot), action_tx.clone()).await?;
         spawn_hud_worker(
-            data_dir,
+            data_dir.clone(),
             Arc::clone(&snapshot),
             action_rx,
             action_tx.clone(),
         );
-        spawn_chat_worker(workspace_dir, addr.port(), Arc::clone(&snapshot), chat_rx);
+        spawn_chat_worker(
+            data_dir,
+            workspace_dir,
+            addr.port(),
+            Arc::clone(&snapshot),
+            chat_rx,
+        );
         Ok::<u16, anyhow::Error>(addr.port())
     })?;
 

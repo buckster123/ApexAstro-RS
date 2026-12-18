@@ -9,7 +9,7 @@ use astro_triage::TimeSeriesTriageResult;
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 
-use crate::chat::{ChatBackend, ChatMessage, PendingPermission};
+use crate::chat::{ChatBackend, ChatMessage, HudChatSessionMeta, PendingPermission};
 
 /// Active tab inside the Mission Control Console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -110,6 +110,8 @@ pub struct HudSnapshot {
     pub chat_busy: bool,
     pub chat_status: Option<String>,
     pub pending_permission: Option<PendingPermission>,
+    pub active_session_id: Option<String>,
+    pub chat_sessions: Vec<HudChatSessionMeta>,
     pub chat_messages: Vec<ChatMessage>,
     pub nordic_station: String,
     pub watch: WatchSchedule,
@@ -146,6 +148,8 @@ impl Default for HudSnapshot {
             chat_busy: false,
             chat_status: None,
             pending_permission: None,
+            active_session_id: None,
+            chat_sessions: Vec::new(),
             chat_messages: Vec::new(),
             nordic_station: "ABK".to_string(),
             watch: WatchSchedule::default(),
@@ -228,6 +232,8 @@ impl HudSnapshot {
             gemini_key_available: self.gemini_key_available,
             chat_busy: self.chat_busy,
             pending_permission: self.pending_permission.clone(),
+            active_session_id: self.active_session_id.clone(),
+            saved_session_count: self.chat_sessions.len(),
             nordic_station: self.nordic_station.clone(),
             watch: self.watch.clone(),
             busy_status: self.busy_status.clone(),
@@ -260,6 +266,9 @@ pub struct HudPublicState {
     pub chat_busy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_permission: Option<PendingPermission>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_session_id: Option<String>,
+    pub saved_session_count: usize,
     pub nordic_station: String,
     pub watch: WatchSchedule,
     #[serde(skip_serializing_if = "Option::is_none")]

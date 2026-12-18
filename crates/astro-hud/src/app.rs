@@ -70,6 +70,7 @@ pub struct AstroHudApp {
     note_draft: String,
     chat_draft: String,
     chat_wide: bool,
+    chat_history_open: bool,
     chat_composer_focused: bool,
     last_composer_h: f32,
     quit_sent: bool,
@@ -120,6 +121,7 @@ impl AstroHudApp {
             note_draft: String::new(),
             chat_draft: String::new(),
             chat_wide: false,
+            chat_history_open: false,
             chat_composer_focused: false,
             last_composer_h: 56.0,
             quit_sent: false,
@@ -791,7 +793,22 @@ impl AstroHudApp {
                     .on_hover_text("Start a fresh CASTOR conversation")
                     .clicked()
                 {
+                    self.chat_history_open = false;
                     self.send_chat(ChatCommand::ResetSession);
+                }
+                let hist_label = format!("Hist ({})", snap.chat_sessions.len());
+                if ui
+                    .add(pill_button(
+                        &hist_label,
+                        self.chat_history_open,
+                        Color32::from_rgb(185, 160, 255),
+                    ))
+                    .on_hover_text(
+                        "Browse & resume past Astro-CASTOR sessions only (no coding logs)",
+                    )
+                    .clicked()
+                {
+                    self.chat_history_open = !self.chat_history_open;
                 }
                 if ui
                     .add(pill_button(
@@ -896,6 +913,128 @@ impl AstroHudApp {
         });
 
         ui.separator();
+
+        // Optional Astro-Only Session History Picker (replays & resumes via ACP `session/load`)
+        if self.chat_history_open {
+            Frame::NONE
+                .fill(Color32::from_rgb(11, 18, 32))
+                .corner_radius(CornerRadius::same(7))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(85, 76, 138)))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("ASTRO-CASTOR SESSION HISTORY")
+                                .strong()
+                                .size(12.5)
+                                .color(Color32::from_rgb(198, 175, 255)),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Close").clicked() {
+                                self.chat_history_open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    if snap.chat_sessions.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No saved Astro sessions yet — start a chat and it will appear here automatically.",
+                            )
+                            .size(13.0)
+                            .color(Color32::from_rgb(155, 182, 204)),
+                        );
+                    } else {
+                        ScrollArea::vertical()
+                            .id_salt("castor_history_scroll")
+                            .max_height(190.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for sess in &snap.chat_sessions {
+                                    let is_active = snap.active_session_id.as_deref()
+                                        == Some(sess.session_id.as_str());
+                                    let row_bg = if is_active {
+                                        Color32::from_rgba_unmultiplied(24, 58, 66, 225)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(18, 28, 46, 210)
+                                    };
+                                    let row_border = if is_active {
+                                        Color32::from_rgb(65, 225, 188)
+                                    } else {
+                                        Color32::from_rgb(42, 68, 98)
+                                    };
+                                    Frame::NONE
+                                        .fill(row_bg)
+                                        .corner_radius(CornerRadius::same(6))
+                                        .stroke(Stroke::new(1.0_f32, row_border))
+                                        .inner_margin(Margin::symmetric(8, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                let title_col = if is_active {
+                                                    Color32::from_rgb(95, 242, 200)
+                                                } else {
+                                                    Color32::from_rgb(225, 240, 252)
+                                                };
+                                                if ui
+                                                    .add_enabled(
+                                                        !snap.chat_busy,
+                                                        egui::Button::new(
+                                                            RichText::new(&sess.title)
+                                                                .strong()
+                                                                .size(13.5)
+                                                                .color(title_col),
+                                                        )
+                                                        .frame(false),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Resume this Astro session via AGY ACP",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.chat_history_open = false;
+                                                    self.send_chat(ChatCommand::LoadSession {
+                                                        session_id: sess.session_id.clone(),
+                                                    });
+                                                }
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .small_button("x")
+                                                            .on_hover_text(
+                                                                "Remove from HUD history list",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.send_chat(
+                                                                ChatCommand::DeleteSessionEntry {
+                                                                    session_id: sess
+                                                                        .session_id
+                                                                        .clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}  |  {}",
+                                                    sess.updated_at_utc, sess.preview
+                                                ))
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(148, 178, 202)),
+                                            );
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    }
+                });
+            ui.add_space(6.0);
+        }
 
         // Reserve space at bottom for optional permission card + status + auto-expanding composer
         let perm_h = if snap.pending_permission.is_some() {
